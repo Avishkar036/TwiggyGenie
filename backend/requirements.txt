@@ -4,6 +4,7 @@ uvicorn[standard]==0.58.0
 pydantic-settings==2.16.4
 SQLAlchemy==2.1.10
 psycopg[binary]==3.3.10
+PyJWT==2.15.1
 
 # Test dependencies
 httpx2==2.18.1

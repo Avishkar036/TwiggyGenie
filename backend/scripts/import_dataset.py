@@ -9,8 +9,8 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from backend.app.database import create_database_engine, create_session_factory
-from backend.app.models import Base, Dish, Restaurant
+from backend.app.database import create_database_engine, create_session_factory, initialize_database
+from backend.app.models import Dish, Restaurant
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATASET_DIR = REPOSITORY_ROOT / "twiggy_genie_v1"
@@ -33,7 +33,7 @@ def import_catalog(session: Session, dataset_dir: Path = DEFAULT_DATASET_DIR) ->
     """Merge source catalog rows by their preserved IDs and return verification counts."""
     restaurants_data = _read_json(dataset_dir / "restaurants.json")
     dishes_data = _read_json(dataset_dir / "dishes.json")
-    Base.metadata.create_all(session.get_bind())
+    initialize_database(session.get_bind())
 
     for row in restaurants_data:
         session.merge(

@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import inspect, select
 from sqlalchemy.exc import IntegrityError
 
-from backend.app.database import create_database_engine, create_session_factory
+from backend.app.database import create_database_engine, create_session_factory, initialize_database
 from backend.app.models import (
     Base,
     Cart,
@@ -77,6 +77,28 @@ def test_database_initialization_and_model_tables(db_session) -> None:
         "users", "dietary_profiles", "restaurants", "dishes", "carts", "cart_items",
         "orders", "order_items", "order_confirmations",
     } <= table_names
+
+
+def test_fresh_local_database_initialization_creates_tables_without_losing_data(tmp_path) -> None:
+    database_path = tmp_path / "fresh-local.sqlite3"
+    engine = create_database_engine(f"sqlite:///{database_path.as_posix()}")
+    try:
+        initialized = initialize_database(engine)
+        table_names = set(inspect(engine).get_table_names())
+        assert {"users", "dietary_profiles"} <= table_names
+        assert {
+            "users", "dietary_profiles", "restaurants", "dishes", "carts", "cart_items",
+            "orders", "order_items", "order_confirmations",
+        } <= set(initialized)
+
+        factory = create_session_factory(engine)
+        with factory.begin() as session:
+            session.add(User())
+        initialize_database(engine)
+        with factory() as session:
+            assert session.scalar(select(User.id)) is not None
+    finally:
+        engine.dispose()
 
 
 def test_user_profile_cart_and_order_relationships(db_session) -> None:

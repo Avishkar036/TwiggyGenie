@@ -37,6 +37,10 @@ The backend uses SQLAlchemy 2.x with PostgreSQL and Psycopg 3. Its URL is read f
 `DATABASE_URL`; SQLite is used for isolated tests. ORM entities are separate from
 Pydantic serialization schemas. Restaurant and dish primary keys preserve the source
 IDs, and the JSON importer merges by those IDs so reruns do not duplicate catalog rows.
+For a fresh local database, run `python -m backend.scripts.init_db` from the repository
+root. This explicit bootstrap creates missing tables after importing all ORM models; it
+does not run in request handling or drop existing data. Use Alembic for later schema
+evolution rather than relying on `create_all()` to alter existing tables.
 
 Users own carts and orders. A dietary profile is one-to-one with its user. Cart items
 retain unit-price snapshots; cart content changes increment an optimistic-lock version.
@@ -45,5 +49,11 @@ Order confirmations carry user/cart ownership, cart version and JSON snapshot/ha
 expiry, and consumed time. A conditional database update validates and consumes a
 matching confirmation atomically; order placement remains a later phase.
 
-The Phase 1 FastAPI application and health endpoint remain in place. Authentication,
-MCP tools, the agent, and order placement are still outside the implemented scope.
+The FastAPI application retains its health endpoint and now provides the Phase 3A
+evaluation-token route. JWTs use HS256 with a required random signing secret, expiry,
+issuer, and audience checks. Only a UUID user subject and standard validation claims
+are included; dietary and personal profile data stays in PostgreSQL. Authenticated
+requests resolve the active user from the verified token. Future data routes must
+scope reads and writes by that authenticated user's ID.
+
+MCP tools, the agent, and order placement remain outside the implemented scope.

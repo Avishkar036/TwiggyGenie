@@ -4,7 +4,9 @@ from collections.abc import Generator
 from functools import lru_cache
 
 from sqlalchemy import Engine, create_engine, event
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from backend.app.config import get_settings
 
@@ -16,11 +18,14 @@ def create_database_engine(database_url: str | None = None) -> Engine:
         raise RuntimeError("DATABASE_URL must be set before opening the database")
 
     options: dict[str, object] = {"pool_pre_ping": True}
-    if resolved_url.startswith("sqlite"):
+    parsed_url = make_url(resolved_url)
+    if parsed_url.get_backend_name() == "sqlite":
         options["connect_args"] = {"check_same_thread": False}
+        if parsed_url.database in (None, "", ":memory:"):
+            options["poolclass"] = StaticPool
 
     engine = create_engine(resolved_url, **options)
-    if resolved_url.startswith("sqlite"):
+    if parsed_url.get_backend_name() == "sqlite":
         @event.listens_for(engine, "connect")
         def _enable_sqlite_foreign_keys(dbapi_connection: object, _: object) -> None:
             cursor = dbapi_connection.cursor()  # type: ignore[attr-defined]
@@ -28,6 +33,19 @@ def create_database_engine(database_url: str | None = None) -> Engine:
             cursor.close()
 
     return engine
+
+
+def initialize_database(engine: Engine) -> tuple[str, ...]:
+    """Create missing tables after registering every application ORM model.
+
+    This is an explicit local/bootstrap operation, not a request-time action.
+    SQLAlchemy's create_all is additive: it does not drop or alter existing tables.
+    """
+    # Importing the models package imports every entity module before create_all.
+    from backend.app.models import Base
+
+    Base.metadata.create_all(bind=engine)
+    return tuple(sorted(Base.metadata.tables))
 
 
 def create_session_factory(engine: Engine) -> sessionmaker[Session]:

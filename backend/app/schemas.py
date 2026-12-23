@@ -2,10 +2,10 @@
 
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 
 class ORMReadSchema(BaseModel):
@@ -108,3 +108,24 @@ class OrderConfirmationRead(ORMReadSchema):
     expires_at: datetime
     consumed_at: datetime | None
     created_at: datetime
+
+
+class EvalTokenRequest(BaseModel):
+    """Dietary profile supplied when creating an evaluation user and token."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    diet: Literal["veg", "jain", "eggetarian", "nonveg"]
+    allergens: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]] = Field(
+        max_length=32
+    )
+    city: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+    budget: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False, max_digits=10, decimal_places=2)
+
+
+class TokenResponse(BaseModel):
+    """Standard OAuth-style bearer token response."""
+
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_in: int = Field(gt=0)

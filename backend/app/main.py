@@ -2,10 +2,10 @@
 
 from fastapi import FastAPI
 
-from backend.app.config import get_settings
+from backend.app.routers.eval_auth import router as eval_auth_router
 
-settings = get_settings()
-app = FastAPI(title=settings.app_name)
+app = FastAPI(title="Twiggy Genie Commerce API")
+app.include_router(eval_auth_router)
 
 
 @app.get("/health", tags=["health"])

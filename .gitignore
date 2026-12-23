@@ -23,3 +23,7 @@ node_modules/
 *.swp
 Thumbs.db
 Desktop.ini
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
