@@ -1,0 +1,5 @@
+# Official MCP SDK and direct runtime dependencies for the isolated MCP app.
+mcp==2.4.0
+httpx2==2.18.1
+uvicorn[standard]==0.58.0
+
