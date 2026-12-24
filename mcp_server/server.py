@@ -1,7 +1,7 @@
 """Official MCP SDK server over Streamable HTTP."""
 
 from decimal import Decimal
-from typing import Any, Annotated
+from typing import Any, Annotated, Literal
 
 import httpx2
 from mcp.server.mcpserver import Context, MCPServer
@@ -98,6 +98,77 @@ def create_app():
             raise ToolError("Commerce API returned an invalid restaurant response.") from exc
         if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
             raise ToolError("Commerce API returned an invalid restaurant response.")
+        return payload
+
+    @mcp_server.tool(
+        name="get_menu",
+        description=(
+            "Get one restaurant's menu through Twiggy Genie's authenticated Commerce API. "
+            "You may filter by dish type, Jain-friendly flag, maximum price, or maximum "
+            "spice level, and paginate with skip and limit. This tool only forwards menu "
+            "filters; the Commerce API remains authoritative for dietary and allergen rules."
+        ),
+    )
+    async def get_menu(
+        ctx: Context,
+        restaurant_id: Annotated[str, Field(min_length=4, max_length=4, pattern=r"^R[0-9]{3}$")],
+        veg_type: Literal["veg", "egg", "nonveg"] | None = None,
+        jain_friendly: bool | None = None,
+        max_price: Annotated[Decimal | None, Field(ge=0)] = None,
+        max_spice_level: Annotated[int | None, Field(ge=0, le=5)] = None,
+        skip: Annotated[int, Field(ge=0)] = 0,
+        limit: Annotated[int, Field(ge=1, le=100)] = 20,
+    ) -> dict[str, Any]:
+        """Return a restaurant summary with a filtered and paginated menu page."""
+        try:
+            authorization = extract_bearer_authorization(ctx.headers or {})
+        except MissingBearerCredentialsError:
+            raise ToolError("Authentication required. Provide a valid bearer token.") from None
+
+        params: dict[str, str | int | Decimal | bool] = {"skip": skip, "limit": limit}
+        for key, value in (
+            ("veg_type", veg_type),
+            ("jain_friendly", jain_friendly),
+            ("max_price", max_price),
+            ("max_spice_level", max_spice_level),
+        ):
+            if value is not None:
+                params[key] = value
+
+        try:
+            response = await get_commerce_client().request(
+                "GET",
+                f"/api/restaurants/{restaurant_id}/menu",
+                authorization=authorization,
+                params=params,
+            )
+        except httpx2.HTTPError:
+            raise ToolError("Menu retrieval is temporarily unavailable.") from None
+
+        if response.status_code == 401:
+            raise ToolError("Authentication failed. Provide a valid bearer token.")
+        if response.status_code == 403:
+            raise ToolError("You are not authorized to view this menu.")
+        if response.status_code == 404:
+            raise ToolError("Restaurant not found.")
+        if response.status_code == 422:
+            raise ToolError("One or more menu filters are invalid.")
+        if response.status_code >= 500:
+            raise ToolError("Menu retrieval is temporarily unavailable.")
+        if response.status_code >= 400:
+            raise ToolError(f"Menu retrieval was rejected (HTTP {response.status_code}).")
+
+        try:
+            payload = response.json()
+        except (ValueError, TypeError):
+            raise ToolError("Commerce API returned an invalid menu response.") from None
+        if (
+            not isinstance(payload, dict)
+            or not isinstance(payload.get("restaurant"), dict)
+            or not isinstance(payload.get("dishes"), list)
+            or any(not isinstance(dish, dict) for dish in payload["dishes"])
+        ):
+            raise ToolError("Commerce API returned an invalid menu response.")
         return payload
 
     @mcp_server.custom_route("/health", methods=["GET"], name="health")

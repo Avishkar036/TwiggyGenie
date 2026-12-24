@@ -45,8 +45,8 @@ async def test_official_client_initializes_over_streamable_http() -> None:
                     tools = await session.list_tools()
 
     assert initialized.server_info.name == "Twiggy Genie MCP"
-    assert [tool.name for tool in tools.tools] == ["search_restaurants"]
-    assert "user_id" not in tools.tools[0].input_schema["properties"]
+    assert [tool.name for tool in tools.tools] == ["search_restaurants", "get_menu"]
+    assert all("user_id" not in tool.input_schema["properties"] for tool in tools.tools)
 
 
 async def _call_search_tool(
@@ -73,6 +73,32 @@ async def _call_search_tool(
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     return await session.call_tool("search_restaurants", arguments or {})
+
+
+async def _call_menu_tool(
+    *,
+    authorization: str | None,
+    arguments: dict[str, object] | None = None,
+):
+    """Call the real get_menu tool over Streamable HTTP with request headers."""
+    test_app = create_app()
+    transport = httpx2.ASGITransport(app=test_app)
+    headers = {"Authorization": authorization} if authorization is not None else {}
+    async with test_app.router.lifespan_context(test_app):
+        async with httpx2.AsyncClient(
+            transport=transport,
+            base_url="http://127.0.0.1:8001",
+            headers=headers,
+            timeout=10,
+        ) as http_client:
+            async with streamable_http_client(
+                "http://127.0.0.1:8001/mcp",
+                http_client=http_client,
+                terminate_on_close=False,
+            ) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    return await session.call_tool("get_menu", arguments or {})
 
 
 @pytest.mark.anyio
@@ -337,6 +363,230 @@ async def test_search_restaurants_hides_upstream_connection_failure(monkeypatch)
     assert "temporarily unavailable" in text
     assert "internal host" not in text
     assert "connection-secret" not in text
+
+
+@pytest.mark.anyio
+async def test_get_menu_forwards_filters_pagination_and_bearer(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    received: list[httpx2.Request] = []
+    menu = {
+        "restaurant": {"id": "R001", "name": "Bengaluru Veg"},
+        "dishes": [{"id": "D0001", "name": "Dosa", "veg_type": "veg"}],
+    }
+
+    async def commerce_api(request: httpx2.Request) -> httpx2.Response:
+        received.append(request)
+        return httpx2.Response(200, json=menu)
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    authorization = "bEaReR user.menu.token"
+    result = await _call_menu_tool(
+        authorization=authorization,
+        arguments={
+            "restaurant_id": "R001",
+            "veg_type": "veg",
+            "jain_friendly": False,
+            "max_price": "250.25",
+            "max_spice_level": 0,
+            "skip": 3,
+            "limit": 9,
+        },
+    )
+
+    assert result.is_error is False
+    assert "D0001" in result.content[0].text
+    assert len(received) == 1
+    assert received[0].url.path == "/api/restaurants/R001/menu"
+    assert dict(received[0].url.params) == {
+        "skip": "3",
+        "limit": "9",
+        "veg_type": "veg",
+        "jain_friendly": "false",
+        "max_price": "250.25",
+        "max_spice_level": "0",
+    }
+    assert received[0].headers["authorization"] == authorization
+
+
+@pytest.mark.anyio
+async def test_get_menu_missing_and_malformed_auth_fail_closed(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    def unexpected_client():
+        pytest.fail("Menu API must not be called without a valid bearer header")
+
+    monkeypatch.setattr(server_module, "get_commerce_client", unexpected_client)
+    for authorization in (None, "Basic abc", "Bearer", "Bearer token with-space"):
+        result = await _call_menu_tool(
+            authorization=authorization,
+            arguments={"restaurant_id": "R001"},
+        )
+        assert result.is_error is True
+        assert "bearer token" in result.content[0].text.lower()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"restaurant_id": "bad"},
+        {"restaurant_id": "R001", "veg_type": "pescatarian"},
+        {"restaurant_id": "R001", "jain_friendly": "sometimes"},
+        {"restaurant_id": "R001", "max_price": -0.01},
+        {"restaurant_id": "R001", "max_spice_level": 6},
+        {"restaurant_id": "R001", "skip": -1},
+        {"restaurant_id": "R001", "limit": 101},
+    ],
+)
+async def test_get_menu_rejects_invalid_arguments_before_commerce_call(
+    monkeypatch,
+    arguments: dict[str, object],
+) -> None:
+    from mcp_server import server as server_module
+
+    def unexpected_client():
+        pytest.fail("Invalid tool arguments must not reach Commerce API")
+
+    monkeypatch.setattr(server_module, "get_commerce_client", unexpected_client)
+    result = await _call_menu_tool(
+        authorization="Bearer valid.menu.token",
+        arguments=arguments,
+    )
+
+    assert result.is_error is True
+
+
+@pytest.mark.anyio
+async def test_get_menu_invalid_token_and_missing_restaurant_are_safe(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    async def commerce_api(request: httpx2.Request) -> httpx2.Response:
+        if request.headers["authorization"] == "Bearer invalid.menu.token":
+            return httpx2.Response(401, json={"detail": "private JWT detail"})
+        return httpx2.Response(404, json={"detail": "private restaurant lookup detail"})
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    invalid_token = "Bearer invalid.menu.token"
+    unauthorized = await _call_menu_tool(
+        authorization=invalid_token,
+        arguments={"restaurant_id": "R001"},
+    )
+    missing_restaurant = await _call_menu_tool(
+        authorization="Bearer valid.menu.token",
+        arguments={"restaurant_id": "R999"},
+    )
+
+    assert unauthorized.is_error is True
+    assert "Authentication failed" in unauthorized.content[0].text
+    assert "private JWT detail" not in unauthorized.content[0].text
+    assert invalid_token not in unauthorized.content[0].text
+    assert missing_restaurant.is_error is True
+    assert "Restaurant not found" in missing_restaurant.content[0].text
+    assert "private restaurant lookup detail" not in missing_restaurant.content[0].text
+
+
+@pytest.mark.anyio
+async def test_get_menu_hides_upstream_http_and_connection_errors(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    async def failing_commerce_api(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith("/R500/menu"):
+            return httpx2.Response(500, text="private body and password")
+        raise httpx2.ConnectError("private host and token", request=request)
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(failing_commerce_api)
+        ),
+    )
+    upstream_error = await _call_menu_tool(
+        authorization="Bearer menu-secret",
+        arguments={"restaurant_id": "R500"},
+    )
+    connection_error = await _call_menu_tool(
+        authorization="Bearer menu-secret",
+        arguments={"restaurant_id": "R001"},
+    )
+
+    for result in (upstream_error, connection_error):
+        assert result.is_error is True
+        assert "private body" not in result.content[0].text
+        assert "private host" not in result.content[0].text
+        assert "menu-secret" not in result.content[0].text
+
+
+@pytest.mark.anyio
+async def test_get_menu_isolates_concurrent_request_tokens(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    first_token = "Bearer menu.user.one"
+    second_token = "Bearer menu.user.two"
+    received: list[str] = []
+
+    async def commerce_api(request: httpx2.Request) -> httpx2.Response:
+        authorization = request.headers["authorization"]
+        received.append(authorization)
+        await asyncio.sleep(0.01)
+        return httpx2.Response(
+            200,
+            json={
+                "restaurant": {"id": "R001"},
+                "dishes": [{"id": authorization.split()[1]}],
+            },
+        )
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    test_app = create_app()
+    transport = httpx2.ASGITransport(app=test_app)
+
+    async def call_with_token(token: str):
+        async with httpx2.AsyncClient(
+            transport=transport,
+            base_url="http://127.0.0.1:8001",
+            headers={"Authorization": token},
+            timeout=10,
+        ) as http_client:
+            async with streamable_http_client(
+                "http://127.0.0.1:8001/mcp",
+                http_client=http_client,
+                terminate_on_close=False,
+            ) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    return await session.call_tool("get_menu", {"restaurant_id": "R001"})
+
+    async with test_app.router.lifespan_context(test_app):
+        first_result, second_result = await asyncio.gather(
+            call_with_token(first_token),
+            call_with_token(second_token),
+        )
+
+    assert set(received) == {first_token, second_token}
+    assert first_result.is_error is False
+    assert second_result.is_error is False
+    assert "menu.user.one" in first_result.content[0].text
+    assert "menu.user.two" in second_result.content[0].text
 
 
 def test_bearer_header_is_forwarded_without_normalizing_value() -> None:
