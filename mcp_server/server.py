@@ -37,6 +37,7 @@ _TOOL_ARGUMENTS = {
         "limit",
     },
     "add_to_cart": {"dish_id", "quantity"},
+    "view_cart": set(),
 }
 
 
@@ -252,6 +253,52 @@ def create_app():
             raise ToolError("Cart update is temporarily unavailable.")
         if response.status_code >= 300:
             raise ToolError(f"Cart update was rejected (HTTP {response.status_code}).")
+
+        try:
+            payload = response.json()
+        except (ValueError, TypeError):
+            raise ToolError("Commerce API returned an invalid cart response.") from None
+        if not isinstance(payload, dict):
+            raise ToolError("Commerce API returned an invalid cart response.")
+        return payload
+
+    @mcp_server.tool(
+        name="view_cart",
+        description=(
+            "Retrieve the authenticated user's active cart through the Commerce API. "
+            "This tool takes no arguments. Commerce determines cart ownership from the "
+            "bearer token and returns its cart items, trusted price snapshots, subtotal, "
+            "and validation warnings."
+        ),
+    )
+    async def view_cart(ctx: Context) -> dict[str, Any]:
+        """Return the authenticated user's active CartResponse unchanged."""
+        try:
+            authorization = extract_bearer_authorization(ctx.headers or {})
+        except MissingBearerCredentialsError:
+            raise ToolError("Authentication required. Provide a valid bearer token.") from None
+
+        try:
+            response = await get_commerce_client().request(
+                "GET",
+                "/api/cart",
+                authorization=authorization,
+            )
+        except httpx2.HTTPError:
+            raise ToolError("Cart retrieval is temporarily unavailable.") from None
+
+        if response.status_code == 401:
+            raise ToolError("Authentication failed. Provide a valid bearer token.")
+        if response.status_code == 403:
+            raise ToolError("You are not authorized to view this cart.")
+        if response.status_code == 409:
+            raise ToolError("The cart cannot be retrieved until its conflict is resolved.")
+        if response.status_code == 422:
+            raise ToolError("The cart failed Commerce dietary or allergen validation.")
+        if response.status_code >= 500:
+            raise ToolError("Cart retrieval is temporarily unavailable.")
+        if response.status_code >= 300:
+            raise ToolError(f"Cart retrieval was rejected (HTTP {response.status_code}).")
 
         try:
             payload = response.json()
