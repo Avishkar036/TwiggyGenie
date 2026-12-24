@@ -45,7 +45,11 @@ async def test_official_client_initializes_over_streamable_http() -> None:
                     tools = await session.list_tools()
 
     assert initialized.server_info.name == "Twiggy Genie MCP"
-    assert [tool.name for tool in tools.tools] == ["search_restaurants", "get_menu"]
+    assert [tool.name for tool in tools.tools] == [
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+    ]
     assert all("user_id" not in tool.input_schema["properties"] for tool in tools.tools)
 
 
@@ -99,6 +103,32 @@ async def _call_menu_tool(
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     return await session.call_tool("get_menu", arguments or {})
+
+
+async def _call_cart_tool(
+    *,
+    authorization: str | None,
+    arguments: dict[str, object] | None = None,
+):
+    """Call the real add_to_cart tool over Streamable HTTP."""
+    test_app = create_app()
+    transport = httpx2.ASGITransport(app=test_app)
+    headers = {"Authorization": authorization} if authorization is not None else {}
+    async with test_app.router.lifespan_context(test_app):
+        async with httpx2.AsyncClient(
+            transport=transport,
+            base_url="http://127.0.0.1:8001",
+            headers=headers,
+            timeout=10,
+        ) as http_client:
+            async with streamable_http_client(
+                "http://127.0.0.1:8001/mcp",
+                http_client=http_client,
+                terminate_on_close=False,
+            ) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    return await session.call_tool("add_to_cart", arguments or {})
 
 
 @pytest.mark.anyio
@@ -587,6 +617,212 @@ async def test_get_menu_isolates_concurrent_request_tokens(monkeypatch) -> None:
     assert second_result.is_error is False
     assert "menu.user.one" in first_result.content[0].text
     assert "menu.user.two" in second_result.content[0].text
+
+
+@pytest.mark.anyio
+async def test_add_to_cart_forwards_only_endpoint_fields_and_bearer(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    received: list[httpx2.Request] = []
+    cart = {"id": "cart-1", "status": "active", "items": [], "subtotal": "0.00"}
+
+    async def commerce_api(request: httpx2.Request) -> httpx2.Response:
+        received.append(request)
+        return httpx2.Response(200, json=cart)
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    authorization = "bEaReR cart.user.token"
+    result = await _call_cart_tool(
+        authorization=authorization,
+        arguments={"dish_id": "D0001", "quantity": 2},
+    )
+
+    assert result.is_error is False
+    assert "cart-1" in result.content[0].text
+    assert len(received) == 1
+    assert received[0].method == "POST"
+    assert received[0].url.path == "/api/cart/items"
+    assert received[0].read() == b'{"dish_id":"D0001","quantity":2}'
+    assert received[0].headers["authorization"] == authorization
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {},
+        {"dish_id": "bad", "quantity": 1},
+        {"dish_id": "D0001", "quantity": 0},
+        {"dish_id": "D0001", "quantity": -1},
+        {"dish_id": "D0001", "quantity": True},
+        {"dish_id": "D0001", "quantity": 1, "user_id": "someone-else"},
+    ],
+)
+async def test_add_to_cart_rejects_invalid_or_extra_arguments(
+    monkeypatch,
+    arguments: dict[str, object],
+) -> None:
+    from mcp_server import server as server_module
+
+    def unexpected_client():
+        pytest.fail("Invalid or extra tool arguments must not reach Commerce API")
+
+    monkeypatch.setattr(server_module, "get_commerce_client", unexpected_client)
+    result = await _call_cart_tool(
+        authorization="Bearer valid.cart.token",
+        arguments=arguments,
+    )
+
+    assert result.is_error is True
+
+
+@pytest.mark.anyio
+async def test_add_to_cart_missing_or_malformed_auth_fails_closed(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    def unexpected_client():
+        pytest.fail("Cart API must not be called without a valid bearer header")
+
+    monkeypatch.setattr(server_module, "get_commerce_client", unexpected_client)
+    for authorization in (None, "Basic abc", "Bearer", "Bearer token with-space"):
+        result = await _call_cart_tool(
+            authorization=authorization,
+            arguments={"dish_id": "D0001", "quantity": 1},
+        )
+        assert result.is_error is True
+        assert "bearer token" in result.content[0].text.lower()
+
+
+@pytest.mark.anyio
+async def test_add_to_cart_invalid_token_and_upstream_http_errors_are_safe(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    async def commerce_api(request: httpx2.Request) -> httpx2.Response:
+        if request.headers["authorization"] == "Bearer invalid.cart.token":
+            return httpx2.Response(401, json={"detail": "private JWT detail"})
+        return httpx2.Response(422, text="private dietary and allergen details")
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    unauthorized = await _call_cart_tool(
+        authorization="Bearer invalid.cart.token",
+        arguments={"dish_id": "D0001", "quantity": 1},
+    )
+    rejected = await _call_cart_tool(
+        authorization="Bearer valid.cart.token",
+        arguments={"dish_id": "D0001", "quantity": 1},
+    )
+
+    assert unauthorized.is_error is True
+    assert "Authentication failed" in unauthorized.content[0].text
+    assert "private JWT detail" not in unauthorized.content[0].text
+    assert "invalid.cart.token" not in unauthorized.content[0].text
+    assert rejected.is_error is True
+    assert "cart rejected" in rejected.content[0].text.lower()
+    assert "private dietary" not in rejected.content[0].text
+
+
+@pytest.mark.anyio
+async def test_add_to_cart_hides_invalid_json_and_connection_failures(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    async def commerce_api(request: httpx2.Request) -> httpx2.Response:
+        if request.headers["authorization"] == "Bearer invalid-json.token":
+            return httpx2.Response(200, text="private response body")
+        raise httpx2.ConnectError("private host and token details", request=request)
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    invalid_json = await _call_cart_tool(
+        authorization="Bearer invalid-json.token",
+        arguments={"dish_id": "D0001", "quantity": 1},
+    )
+    connection_error = await _call_cart_tool(
+        authorization="Bearer connection-secret",
+        arguments={"dish_id": "D0001", "quantity": 1},
+    )
+
+    assert invalid_json.is_error is True
+    assert "invalid cart response" in invalid_json.content[0].text.lower()
+    assert "private response body" not in invalid_json.content[0].text
+    assert connection_error.is_error is True
+    assert "temporarily unavailable" in connection_error.content[0].text
+    assert "private host" not in connection_error.content[0].text
+    assert "connection-secret" not in connection_error.content[0].text
+
+
+@pytest.mark.anyio
+async def test_add_to_cart_isolates_concurrent_request_tokens(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    first_token = "Bearer cart.user.one"
+    second_token = "Bearer cart.user.two"
+    received: list[str] = []
+
+    async def commerce_api(request: httpx2.Request) -> httpx2.Response:
+        authorization = request.headers["authorization"]
+        received.append(authorization)
+        await asyncio.sleep(0.01)
+        return httpx2.Response(
+            200,
+            json={"id": authorization.split()[1], "status": "active", "items": []},
+        )
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    test_app = create_app()
+    transport = httpx2.ASGITransport(app=test_app)
+
+    async def call_with_token(token: str):
+        async with httpx2.AsyncClient(
+            transport=transport,
+            base_url="http://127.0.0.1:8001",
+            headers={"Authorization": token},
+            timeout=10,
+        ) as http_client:
+            async with streamable_http_client(
+                "http://127.0.0.1:8001/mcp",
+                http_client=http_client,
+                terminate_on_close=False,
+            ) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    return await session.call_tool(
+                        "add_to_cart", {"dish_id": "D0001", "quantity": 1}
+                    )
+
+    async with test_app.router.lifespan_context(test_app):
+        first_result, second_result = await asyncio.gather(
+            call_with_token(first_token),
+            call_with_token(second_token),
+        )
+
+    assert set(received) == {first_token, second_token}
+    assert first_result.is_error is False
+    assert second_result.is_error is False
+    assert "cart.user.one" in first_result.content[0].text
+    assert "cart.user.two" in second_result.content[0].text
 
 
 def test_bearer_header_is_forwarded_without_normalizing_value() -> None:

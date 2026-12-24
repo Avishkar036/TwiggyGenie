@@ -18,6 +18,43 @@ from mcp_server.commerce_client import (
 from mcp_server.config import Settings
 
 
+_TOOL_ARGUMENTS = {
+    "search_restaurants": {
+        "city",
+        "cuisine",
+        "veg_available",
+        "min_rating",
+        "skip",
+        "limit",
+    },
+    "get_menu": {
+        "restaurant_id",
+        "veg_type",
+        "jain_friendly",
+        "max_price",
+        "max_spice_level",
+        "skip",
+        "limit",
+    },
+    "add_to_cart": {"dish_id", "quantity"},
+}
+
+
+class StrictMCPServer(MCPServer):
+    """Reject unknown tool arguments instead of letting schema parsing ignore them."""
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        context: Context | None = None,
+    ):
+        allowed = _TOOL_ARGUMENTS.get(name)
+        if allowed is not None and set(arguments) - allowed:
+            raise ToolError("Unexpected tool argument.")
+        return await super().call_tool(name, arguments, context)
+
+
 def get_commerce_client() -> CommerceAPIClient:
     """Build a client without storing request credentials in server state."""
     settings = Settings.from_environment()
@@ -26,7 +63,7 @@ def get_commerce_client() -> CommerceAPIClient:
 
 def create_app():
     """Build an MCP ASGI app; a fresh server instance supports isolated tests."""
-    mcp_server = MCPServer(name="Twiggy Genie MCP", version="0.1.0")
+    mcp_server = StrictMCPServer(name="Twiggy Genie MCP", version="0.1.0")
 
     @mcp_server.tool(
         name="search_restaurants",
@@ -169,6 +206,59 @@ def create_app():
             or any(not isinstance(dish, dict) for dish in payload["dishes"])
         ):
             raise ToolError("Commerce API returned an invalid menu response.")
+        return payload
+
+    @mcp_server.tool(
+        name="add_to_cart",
+        description=(
+            "Add a dish to the authenticated user's active cart through the Commerce API. "
+            "Provide only the catalog dish_id and a positive integer quantity. The API "
+            "determines the user from the bearer token and enforces cart, price, dietary, "
+            "allergen, and restaurant consistency rules."
+        ),
+    )
+    async def add_to_cart(
+        ctx: Context,
+        dish_id: Annotated[str, Field(min_length=5, max_length=5, pattern=r"^D[0-9]{4}$")],
+        quantity: Annotated[int, Field(gt=0, strict=True)],
+    ) -> dict[str, Any]:
+        """Add a catalog dish using server-side price and cart validation."""
+        try:
+            authorization = extract_bearer_authorization(ctx.headers or {})
+        except MissingBearerCredentialsError:
+            raise ToolError("Authentication required. Provide a valid bearer token.") from None
+
+        try:
+            response = await get_commerce_client().request(
+                "POST",
+                "/api/cart/items",
+                authorization=authorization,
+                json={"dish_id": dish_id, "quantity": quantity},
+            )
+        except httpx2.HTTPError:
+            raise ToolError("Cart update is temporarily unavailable.") from None
+
+        if response.status_code == 401:
+            raise ToolError("Authentication failed. Provide a valid bearer token.")
+        if response.status_code == 403:
+            raise ToolError("You are not authorized to update this cart.")
+        if response.status_code == 404:
+            raise ToolError("Dish not found.")
+        if response.status_code == 409:
+            raise ToolError("The cart changed or is unavailable; retrieve it and try again.")
+        if response.status_code == 422:
+            raise ToolError("The cart rejected this dish or quantity.")
+        if response.status_code >= 500:
+            raise ToolError("Cart update is temporarily unavailable.")
+        if response.status_code >= 300:
+            raise ToolError(f"Cart update was rejected (HTTP {response.status_code}).")
+
+        try:
+            payload = response.json()
+        except (ValueError, TypeError):
+            raise ToolError("Commerce API returned an invalid cart response.") from None
+        if not isinstance(payload, dict):
+            raise ToolError("Commerce API returned an invalid cart response.")
         return payload
 
     @mcp_server.custom_route("/health", methods=["GET"], name="health")
