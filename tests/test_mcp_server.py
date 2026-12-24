@@ -1,6 +1,7 @@
 """Connectivity and credential-boundary tests for the MCP foundation."""
 
 import asyncio
+import json
 
 import pytest
 import httpx2
@@ -50,6 +51,7 @@ async def test_official_client_initializes_over_streamable_http() -> None:
         "get_menu",
         "add_to_cart",
         "view_cart",
+        "preview_order",
     ]
     assert all("user_id" not in tool.input_schema["properties"] for tool in tools.tools)
 
@@ -156,6 +158,32 @@ async def _call_view_cart_tool(
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     return await session.call_tool("view_cart", arguments or {})
+
+
+async def _call_preview_order_tool(
+    *,
+    authorization: str | None,
+    arguments: dict[str, object] | None = None,
+):
+    """Call the real preview_order tool over Streamable HTTP."""
+    test_app = create_app()
+    transport = httpx2.ASGITransport(app=test_app)
+    headers = {"Authorization": authorization} if authorization is not None else {}
+    async with test_app.router.lifespan_context(test_app):
+        async with httpx2.AsyncClient(
+            transport=transport,
+            base_url="http://127.0.0.1:8001",
+            headers=headers,
+            timeout=10,
+        ) as http_client:
+            async with streamable_http_client(
+                "http://127.0.0.1:8001/mcp",
+                http_client=http_client,
+                terminate_on_close=False,
+            ) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    return await session.call_tool("preview_order", arguments or {})
 
 
 @pytest.mark.anyio
@@ -1071,6 +1099,249 @@ async def test_view_cart_isolates_concurrent_request_tokens(monkeypatch) -> None
     assert second_result.is_error is False
     assert "cart.view.user.one" in first_result.content[0].text
     assert "cart.view.user.two" in second_result.content[0].text
+
+
+@pytest.mark.anyio
+async def test_preview_order_forwards_exact_request_and_backend_confirmation(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    received: list[httpx2.Request] = []
+    confirmation_id = "d5b109ce-ea89-4b08-ae6a-46a2fbe0c233"
+    preview = {
+        "restaurant": {"id": "R001", "name": "Bengaluru Veg"},
+        "items": [{"dish_id": "D0001", "dish_name": "Dosa", "quantity": 1}],
+        "subtotal": "250.00",
+        "currency": "INR",
+        "requires_explicit_confirmation": False,
+        "delivery_latitude": "12.345678901234567",
+        "delivery_longitude": "77.123456789012345",
+        "confirmation_id": confirmation_id,
+        "confirmation_expires_at": "2026-12-24T10:05:00Z",
+    }
+
+    async def commerce_api(request: httpx2.Request) -> httpx2.Response:
+        received.append(request)
+        return httpx2.Response(200, json=preview)
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    authorization = "bEaReR preview.user.token"
+    result = await _call_preview_order_tool(
+        authorization=authorization,
+        arguments={
+            "delivery_latitude": "12.345678901234567",
+            "delivery_longitude": "77.123456789012345",
+            "high_value_confirmed": True,
+        },
+    )
+
+    assert result.is_error is False
+    assert confirmation_id in result.content[0].text
+    assert len(received) == 1
+    request = received[0]
+    assert request.method == "POST"
+    assert request.url.path == "/api/orders/preview"
+    assert json.loads(request.read()) == {
+        "high_value_confirmed": True,
+        "delivery_latitude": "12.345678901234567",
+        "delivery_longitude": "77.123456789012345",
+    }
+    assert request.headers["authorization"] == authorization
+
+
+@pytest.mark.anyio
+async def test_preview_order_rejects_invalid_or_extra_arguments_before_commerce(
+    monkeypatch,
+) -> None:
+    from mcp_server import server as server_module
+
+    def unexpected_client():
+        pytest.fail("Invalid or extra preview arguments must not reach Commerce")
+
+    monkeypatch.setattr(server_module, "get_commerce_client", unexpected_client)
+    invalid_arguments = [
+        {"delivery_latitude": 10},
+        {
+            "delivery_latitude": 90.01,
+            "delivery_longitude": 70,
+        },
+        {
+            "delivery_latitude": 10,
+            "delivery_longitude": -180.01,
+        },
+        {
+            "delivery_latitude": 10,
+            "delivery_longitude": 70,
+            "high_value_confirmed": "maybe",
+        },
+        {
+            "delivery_latitude": 10,
+            "delivery_longitude": 70,
+            "user_id": "someone-else",
+        },
+    ]
+    for arguments in invalid_arguments:
+        result = await _call_preview_order_tool(
+            authorization="Bearer valid.preview.token",
+            arguments=arguments,
+        )
+        assert result.is_error is True
+
+
+@pytest.mark.anyio
+async def test_preview_order_missing_malformed_and_invalid_auth_are_safe(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    async def commerce_api(request: httpx2.Request) -> httpx2.Response:
+        assert request.headers["authorization"] == "Bearer invalid.preview.token"
+        return httpx2.Response(401, json={"detail": "private JWT validation details"})
+
+    def unexpected_client():
+        pytest.fail("Missing or malformed credentials must fail before Commerce")
+
+    monkeypatch.setattr(server_module, "get_commerce_client", unexpected_client)
+    required_body = {"delivery_latitude": 10, "delivery_longitude": 70}
+    for authorization in (None, "Basic abc", "Bearer", "Bearer token with-space"):
+        result = await _call_preview_order_tool(
+            authorization=authorization,
+            arguments=required_body,
+        )
+        assert result.is_error is True
+        assert "bearer token" in result.content[0].text.lower()
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    result = await _call_preview_order_tool(
+        authorization="Bearer invalid.preview.token",
+        arguments=required_body,
+    )
+    assert result.is_error is True
+    assert "Authentication failed" in result.content[0].text
+    assert "private JWT validation details" not in result.content[0].text
+    assert "invalid.preview.token" not in result.content[0].text
+
+
+@pytest.mark.anyio
+async def test_preview_order_hides_upstream_http_json_and_connection_errors(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    async def commerce_api(request: httpx2.Request) -> httpx2.Response:
+        authorization = request.headers["authorization"]
+        if authorization == "Bearer preview-http-error":
+            return httpx2.Response(422, text="private cart and dietary details")
+        if authorization == "Bearer preview-invalid-json":
+            return httpx2.Response(200, text="private response body")
+        raise httpx2.ConnectError("private host and token details", request=request)
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    arguments = {"delivery_latitude": 10, "delivery_longitude": 70}
+    http_error = await _call_preview_order_tool(
+        authorization="Bearer preview-http-error",
+        arguments=arguments,
+    )
+    invalid_json = await _call_preview_order_tool(
+        authorization="Bearer preview-invalid-json",
+        arguments=arguments,
+    )
+    connection_error = await _call_preview_order_tool(
+        authorization="Bearer preview-connection-secret",
+        arguments=arguments,
+    )
+
+    assert http_error.is_error is True
+    assert "validation failed" in http_error.content[0].text.lower()
+    assert "private cart" not in http_error.content[0].text
+    assert invalid_json.is_error is True
+    assert "invalid order preview response" in invalid_json.content[0].text.lower()
+    assert "private response body" not in invalid_json.content[0].text
+    assert connection_error.is_error is True
+    assert "temporarily unavailable" in connection_error.content[0].text
+    assert "private host" not in connection_error.content[0].text
+    assert "preview-connection-secret" not in connection_error.content[0].text
+
+
+@pytest.mark.anyio
+async def test_preview_order_isolates_concurrent_tokens_and_confirmations(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    first_token = "Bearer preview.user.one"
+    second_token = "Bearer preview.user.two"
+    received: list[str] = []
+
+    async def commerce_api(request: httpx2.Request) -> httpx2.Response:
+        authorization = request.headers["authorization"]
+        received.append(authorization)
+        await asyncio.sleep(0.01)
+        confirmation_id = (
+            "11111111-1111-4111-8111-111111111111"
+            if authorization == first_token
+            else "22222222-2222-4222-8222-222222222222"
+        )
+        return httpx2.Response(
+            200,
+            json={
+                "confirmation_id": confirmation_id,
+                "restaurant": {"id": "R001"},
+                "items": [],
+            },
+        )
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    test_app = create_app()
+    transport = httpx2.ASGITransport(app=test_app)
+
+    async def call_with_token(token: str):
+        async with httpx2.AsyncClient(
+            transport=transport,
+            base_url="http://127.0.0.1:8001",
+            headers={"Authorization": token},
+            timeout=10,
+        ) as http_client:
+            async with streamable_http_client(
+                "http://127.0.0.1:8001/mcp",
+                http_client=http_client,
+                terminate_on_close=False,
+            ) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    return await session.call_tool(
+                        "preview_order",
+                        {"delivery_latitude": 10, "delivery_longitude": 70},
+                    )
+
+    async with test_app.router.lifespan_context(test_app):
+        first_result, second_result = await asyncio.gather(
+            call_with_token(first_token),
+            call_with_token(second_token),
+        )
+
+    assert set(received) == {first_token, second_token}
+    assert first_result.is_error is False
+    assert second_result.is_error is False
+    assert "11111111-1111-4111-8111-111111111111" in first_result.content[0].text
+    assert "22222222-2222-4222-8222-222222222222" in second_result.content[0].text
 
 
 def test_bearer_header_is_forwarded_without_normalizing_value() -> None:

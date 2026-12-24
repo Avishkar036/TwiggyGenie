@@ -38,6 +38,11 @@ _TOOL_ARGUMENTS = {
     },
     "add_to_cart": {"dish_id", "quantity"},
     "view_cart": set(),
+    "preview_order": {
+        "delivery_latitude",
+        "delivery_longitude",
+        "high_value_confirmed",
+    },
 }
 
 
@@ -306,6 +311,71 @@ def create_app():
             raise ToolError("Commerce API returned an invalid cart response.") from None
         if not isinstance(payload, dict):
             raise ToolError("Commerce API returned an invalid cart response.")
+        return payload
+
+    @mcp_server.tool(
+        name="preview_order",
+        description=(
+            "Request an order preview from the authenticated Commerce API. Supply the "
+            "delivery latitude and longitude, and set high_value_confirmed only when the "
+            "customer explicitly confirms a high-value order. Commerce validates the cart, "
+            "coordinates, dietary and allergen restrictions, and issues any confirmation ID."
+        ),
+    )
+    async def preview_order(
+        ctx: Context,
+        delivery_latitude: Annotated[
+            Decimal,
+            Field(ge=-90, le=90, allow_inf_nan=False),
+        ],
+        delivery_longitude: Annotated[
+            Decimal,
+            Field(ge=-180, le=180, allow_inf_nan=False),
+        ],
+        high_value_confirmed: bool = False,
+    ) -> dict[str, Any]:
+        """Forward preview details and return Commerce's response unchanged."""
+        try:
+            authorization = extract_bearer_authorization(ctx.headers or {})
+        except MissingBearerCredentialsError:
+            raise ToolError("Authentication required. Provide a valid bearer token.") from None
+
+        # Decimal coordinates are encoded as decimal strings to preserve precision;
+        # Pydantic's Decimal request fields accept these lossless JSON values.
+        request_body = {
+            "high_value_confirmed": high_value_confirmed,
+            "delivery_latitude": str(delivery_latitude),
+            "delivery_longitude": str(delivery_longitude),
+        }
+        try:
+            response = await get_commerce_client().request(
+                "POST",
+                "/api/orders/preview",
+                authorization=authorization,
+                json=request_body,
+            )
+        except httpx2.HTTPError:
+            raise ToolError("Order preview is temporarily unavailable.") from None
+
+        if response.status_code == 401:
+            raise ToolError("Authentication failed. Provide a valid bearer token.")
+        if response.status_code == 403:
+            raise ToolError("You are not authorized to preview this order.")
+        if response.status_code == 409:
+            raise ToolError("The cart cannot be previewed in its current state.")
+        if response.status_code == 422:
+            raise ToolError("Order preview validation failed.")
+        if response.status_code >= 500:
+            raise ToolError("Order preview is temporarily unavailable.")
+        if response.status_code >= 300:
+            raise ToolError(f"Order preview was rejected (HTTP {response.status_code}).")
+
+        try:
+            payload = response.json()
+        except (ValueError, TypeError):
+            raise ToolError("Commerce API returned an invalid order preview response.") from None
+        if not isinstance(payload, dict):
+            raise ToolError("Commerce API returned an invalid order preview response.")
         return payload
 
     @mcp_server.custom_route("/health", methods=["GET"], name="health")
