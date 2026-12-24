@@ -1,5 +1,7 @@
 """Connectivity and credential-boundary tests for the MCP foundation."""
 
+import asyncio
+
 import pytest
 import httpx2
 from mcp import ClientSession
@@ -10,7 +12,7 @@ from mcp_server.commerce_client import (
     MissingBearerCredentialsError,
     extract_bearer_authorization,
 )
-from mcp_server.server import app
+from mcp_server.server import app, create_app
 
 
 @pytest.mark.anyio
@@ -25,8 +27,9 @@ async def test_health_is_public_and_returns_ok() -> None:
 
 @pytest.mark.anyio
 async def test_official_client_initializes_over_streamable_http() -> None:
-    transport = httpx2.ASGITransport(app=app)
-    async with app.router.lifespan_context(app):
+    test_app = create_app()
+    transport = httpx2.ASGITransport(app=test_app)
+    async with test_app.router.lifespan_context(test_app):
         async with httpx2.AsyncClient(
             transport=transport,
             base_url="http://127.0.0.1:8001",
@@ -42,7 +45,298 @@ async def test_official_client_initializes_over_streamable_http() -> None:
                     tools = await session.list_tools()
 
     assert initialized.server_info.name == "Twiggy Genie MCP"
-    assert tools.tools == []
+    assert [tool.name for tool in tools.tools] == ["search_restaurants"]
+    assert "user_id" not in tools.tools[0].input_schema["properties"]
+
+
+async def _call_search_tool(
+    *,
+    authorization: str | None,
+    arguments: dict[str, object] | None = None,
+):
+    """Call the real MCP tool over Streamable HTTP with one request's headers."""
+    test_app = create_app()
+    transport = httpx2.ASGITransport(app=test_app)
+    headers = {"Authorization": authorization} if authorization is not None else {}
+    async with test_app.router.lifespan_context(test_app):
+        async with httpx2.AsyncClient(
+            transport=transport,
+            base_url="http://127.0.0.1:8001",
+            headers=headers,
+            timeout=10,
+        ) as http_client:
+            async with streamable_http_client(
+                "http://127.0.0.1:8001/mcp",
+                http_client=http_client,
+                terminate_on_close=False,
+            ) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    return await session.call_tool("search_restaurants", arguments or {})
+
+
+@pytest.mark.anyio
+async def test_search_restaurants_forwards_filters_and_returns_results(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    received: list[httpx2.Request] = []
+
+    async def commerce_api(request: httpx2.Request) -> httpx2.Response:
+        received.append(request)
+        return httpx2.Response(
+            200,
+            json=[
+                {
+                    "id": "R001",
+                    "name": "Bengaluru Veg",
+                    "city": "Bengaluru",
+                    "cuisine": "South Indian",
+                    "description": "Vegetarian choices",
+                    "lat": "13.042210",
+                    "lng": "77.613550",
+                    "rating": "4.7",
+                    "open_hours": "10:00-23:00",
+                    "is_open": True,
+                    "price_band": 2,
+                }
+            ],
+        )
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test",
+            transport=httpx2.MockTransport(commerce_api),
+        ),
+    )
+    authorization = "Bearer request-scoped.jwt"
+    result = await _call_search_tool(
+        authorization=authorization,
+        arguments={
+            "city": "Bengaluru",
+            "cuisine": "South Indian",
+            "veg_available": True,
+            "min_rating": 4.5,
+            "skip": 2,
+            "limit": 7,
+        },
+    )
+
+    assert result.is_error is False
+    assert "R001" in result.content[0].text
+    assert len(received) == 1
+    assert received[0].url.path == "/api/restaurants"
+    assert dict(received[0].url.params) == {
+        "skip": "2",
+        "limit": "7",
+        "city": "Bengaluru",
+        "cuisine": "South Indian",
+        "veg_available": "true",
+        "min_rating": "4.5",
+    }
+    assert received[0].headers["authorization"] == authorization
+
+
+@pytest.mark.anyio
+async def test_search_restaurants_isolates_concurrent_bearer_tokens(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    first_token = "Bearer first.user.jwt"
+    second_token = "Bearer second.user.jwt"
+    received: list[str] = []
+
+    async def commerce_api(request: httpx2.Request) -> httpx2.Response:
+        authorization = request.headers["authorization"]
+        received.append(authorization)
+        await asyncio.sleep(0.01)
+        return httpx2.Response(200, json=[{"id": authorization.split()[1]}])
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test",
+            transport=httpx2.MockTransport(commerce_api),
+        ),
+    )
+    test_app = create_app()
+    transport = httpx2.ASGITransport(app=test_app)
+
+    async def call_with_token(token: str):
+        async with httpx2.AsyncClient(
+            transport=transport,
+            base_url="http://127.0.0.1:8001",
+            headers={"Authorization": token},
+            timeout=10,
+        ) as http_client:
+            async with streamable_http_client(
+                "http://127.0.0.1:8001/mcp",
+                http_client=http_client,
+                terminate_on_close=False,
+            ) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    return await session.call_tool("search_restaurants", {})
+
+    async with test_app.router.lifespan_context(test_app):
+        first_result, second_result = await asyncio.gather(
+            call_with_token(first_token),
+            call_with_token(second_token),
+        )
+
+    assert set(received) == {first_token, second_token}
+    assert first_result.is_error is False
+    assert second_result.is_error is False
+    assert "first.user.jwt" in first_result.content[0].text
+    assert "second.user.jwt" in second_result.content[0].text
+
+
+@pytest.mark.anyio
+async def test_search_restaurants_omits_unsupplied_optional_filters(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    captured_params: list[dict[str, str]] = []
+
+    async def commerce_api(request: httpx2.Request) -> httpx2.Response:
+        captured_params.append(dict(request.url.params))
+        return httpx2.Response(200, json=[])
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    result = await _call_search_tool(authorization="Bearer valid.jwt")
+
+    assert result.is_error is False
+    assert captured_params == [{"skip": "0", "limit": "20"}]
+
+
+@pytest.mark.anyio
+async def test_search_restaurants_missing_credentials_fails_before_commerce_call(
+    monkeypatch,
+) -> None:
+    from mcp_server import server as server_module
+
+    def unexpected_client():
+        pytest.fail("Commerce API must not be called without bearer credentials")
+
+    monkeypatch.setattr(server_module, "get_commerce_client", unexpected_client)
+    result = await _call_search_tool(authorization=None)
+
+    assert result.is_error is True
+    assert "Authentication required" in result.content[0].text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "authorization",
+    ["Basic abc", "Bearer", "Bearer token with-space"],
+)
+async def test_search_restaurants_rejects_malformed_authorization(
+    monkeypatch,
+    authorization: str,
+) -> None:
+    from mcp_server import server as server_module
+
+    def unexpected_client():
+        pytest.fail("Malformed credentials must not be forwarded to Commerce API")
+
+    monkeypatch.setattr(server_module, "get_commerce_client", unexpected_client)
+    result = await _call_search_tool(authorization=authorization)
+
+    assert result.is_error is True
+    assert "bearer token" in result.content[0].text.lower()
+
+
+@pytest.mark.anyio
+async def test_search_restaurants_rejects_invalid_pagination(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    def unexpected_client():
+        pytest.fail("Invalid tool arguments must be rejected before calling Commerce API")
+
+    monkeypatch.setattr(server_module, "get_commerce_client", unexpected_client)
+    result = await _call_search_tool(
+        authorization="Bearer valid.jwt",
+        arguments={"skip": -1, "limit": 101},
+    )
+
+    assert result.is_error is True
+    assert "skip" in result.content[0].text or "limit" in result.content[0].text
+
+
+@pytest.mark.anyio
+async def test_search_restaurants_invalid_token_returns_safe_auth_error(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    async def commerce_api(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(401, json={"detail": "private token validation details"})
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    token = "invalid-sensitive-token"
+    result = await _call_search_tool(authorization=f"Bearer {token}")
+    text = result.content[0].text
+
+    assert result.is_error is True
+    assert "Authentication failed" in text
+    assert "private token validation details" not in text
+    assert token not in text
+
+
+@pytest.mark.anyio
+async def test_search_restaurants_hides_commerce_api_errors(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    async def commerce_api(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(500, text="database password=do-not-show")
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    result = await _call_search_tool(authorization="Bearer secret-token")
+    text = result.content[0].text
+
+    assert result.is_error is True
+    assert "temporarily unavailable" in text
+    assert "database password" not in text
+    assert "secret-token" not in text
+
+
+@pytest.mark.anyio
+async def test_search_restaurants_hides_upstream_connection_failure(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    async def commerce_api(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("internal host and token details", request=request)
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    result = await _call_search_tool(authorization="Bearer connection-secret")
+    text = result.content[0].text
+
+    assert result.is_error is True
+    assert "temporarily unavailable" in text
+    assert "internal host" not in text
+    assert "connection-secret" not in text
 
 
 def test_bearer_header_is_forwarded_without_normalizing_value() -> None:
