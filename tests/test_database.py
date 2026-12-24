@@ -110,7 +110,7 @@ def test_user_profile_cart_and_order_relationships(db_session) -> None:
     cart = Cart(restaurant=restaurant)
     cart.items.append(CartItem(dish=dish, quantity=2, unit_price=Decimal("343.00")))
     order = Order(
-        restaurant=restaurant, status="draft", subtotal=Decimal("686.00"),
+        restaurant=restaurant, status="PLACED", subtotal=Decimal("686.00"),
         delivery_fee=Decimal("0.00"), tax=Decimal("0.00"), total=Decimal("686.00"),
         items=[OrderItem(dish=dish, quantity=2, unit_price=Decimal("343.00"), dish_name_snapshot="Dosa")],
     )

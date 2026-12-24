@@ -3,7 +3,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import SecretStr, field_validator
+from pydantic import SecretStr, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -47,6 +47,29 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+
+class DatabaseSettings(BaseSettings):
+    """Database-only settings used by migration commands without JWT coupling."""
+
+    database_url: str
+
+    model_config = SettingsConfigDict(
+        env_file=Path(__file__).resolve().parents[1] / ".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+
+def get_database_url(*, env_file: Path | None = None) -> str:
+    """Resolve DATABASE_URL with the same environment and backend/.env precedence as the API."""
+    try:
+        settings = DatabaseSettings(_env_file=env_file) if env_file is not None else DatabaseSettings()
+    except ValidationError as exc:
+        raise RuntimeError(
+            "DATABASE_URL is required for Alembic; set it in the environment or backend/.env"
+        ) from exc
+    return settings.database_url
 
 
 @lru_cache

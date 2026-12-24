@@ -56,6 +56,13 @@ class DishRead(ORMReadSchema):
     rating: Decimal = Field(ge=0, le=5)
 
 
+class RestaurantMenuRead(ORMReadSchema):
+    """Restaurant summary with a page of matching menu dishes."""
+
+    restaurant: RestaurantRead
+    dishes: list[DishRead]
+
+
 class CartItemRead(ORMReadSchema):
     id: UUID
     dish_id: str
@@ -74,6 +81,77 @@ class CartRead(ORMReadSchema):
     updated_at: datetime
 
 
+class CartValidationWarning(BaseModel):
+    """A catalog attribute is unknown and cannot be treated as verified safe."""
+
+    dish_id: str
+    dish_name: str
+    code: Literal["spice_level_unknown"]
+    message: str
+
+
+class CartResponse(CartRead):
+    """Cart details with snapshot subtotal and explicit safety uncertainty notices."""
+
+    subtotal: Decimal = Field(ge=0)
+    validation_warnings: list[CartValidationWarning] = Field(default_factory=list)
+
+
+class CartAddItemRequest(BaseModel):
+    """Dish and quantity to add; price is always sourced from the catalog."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dish_id: Annotated[str, StringConstraints(min_length=5, max_length=5, pattern=r"^D[0-9]{4}$")]
+    quantity: int = Field(gt=0, strict=True)
+
+
+class CartQuantityUpdateRequest(BaseModel):
+    """Replacement quantity for an existing cart line."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    quantity: int = Field(gt=0, strict=True)
+
+
+class OrderPreviewRequest(BaseModel):
+    """Destination and explicit acknowledgment used to create a cart confirmation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    high_value_confirmed: bool = False
+    delivery_latitude: Decimal = Field(ge=-90, le=90, allow_inf_nan=False)
+    delivery_longitude: Decimal = Field(ge=-180, le=180, allow_inf_nan=False)
+
+
+class OrderPreviewItem(BaseModel):
+    dish_id: str
+    dish_name: str
+    quantity: int = Field(gt=0)
+    unit_price: Decimal = Field(ge=0)
+    line_total: Decimal = Field(ge=0)
+
+
+class OrderPreviewResponse(BaseModel):
+    restaurant: RestaurantRead
+    items: list[OrderPreviewItem]
+    subtotal: Decimal = Field(ge=0)
+    currency: Literal["INR"] = "INR"
+    requires_explicit_confirmation: bool
+    delivery_latitude: Decimal = Field(ge=-90, le=90)
+    delivery_longitude: Decimal = Field(ge=-180, le=180)
+    confirmation_id: UUID | None = None
+    confirmation_expires_at: datetime | None = None
+
+
+class OrderPlacementRequest(BaseModel):
+    """Backend-issued preview confirmation required for order placement."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    confirmation_id: UUID
+
+
 class OrderItemRead(ORMReadSchema):
     id: UUID
     dish_id: str
@@ -82,11 +160,16 @@ class OrderItemRead(ORMReadSchema):
     dish_name_snapshot: str
 
 
+OrderStatus = Literal[
+    "PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"
+]
+
+
 class OrderRead(ORMReadSchema):
     id: UUID
     user_id: UUID
     restaurant_id: str
-    status: str
+    status: OrderStatus
     delivery_address_snapshot: dict[str, Any] | None
     subtotal: Decimal = Field(ge=0)
     delivery_fee: Decimal = Field(ge=0)
@@ -96,6 +179,33 @@ class OrderRead(ORMReadSchema):
     items: list[OrderItemRead]
     created_at: datetime
     updated_at: datetime
+
+
+class OrderPlacementResponse(BaseModel):
+    id: UUID
+    status: OrderStatus
+    restaurant: RestaurantRead
+    items: list[OrderItemRead]
+    subtotal: Decimal = Field(ge=0)
+    total: Decimal = Field(ge=0)
+    currency: Literal["INR"] = "INR"
+    created_at: datetime
+    eta_minutes: int | None = Field(default=None, ge=0)
+
+
+class OrderTrackingResponse(BaseModel):
+    id: UUID
+    status: OrderStatus
+    restaurant: RestaurantRead
+    items: list[OrderItemRead]
+    subtotal: Decimal = Field(ge=0)
+    delivery_fee: Decimal = Field(ge=0)
+    tax: Decimal = Field(ge=0)
+    total: Decimal = Field(ge=0)
+    currency: Literal["INR"]
+    created_at: datetime
+    updated_at: datetime
+    eta_minutes: int | None = Field(default=None, ge=0)
 
 
 class OrderConfirmationRead(ORMReadSchema):

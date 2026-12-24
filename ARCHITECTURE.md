@@ -39,21 +39,37 @@ Pydantic serialization schemas. Restaurant and dish primary keys preserve the so
 IDs, and the JSON importer merges by those IDs so reruns do not duplicate catalog rows.
 For a fresh local database, run `python -m backend.scripts.init_db` from the repository
 root. This explicit bootstrap creates missing tables after importing all ORM models; it
-does not run in request handling or drop existing data. Use Alembic for later schema
-evolution rather than relying on `create_all()` to alter existing tables.
+does not run in request handling or drop existing data. Use Alembic for schema
+evolution rather than relying on `create_all()` to alter existing tables. After the
+tables exist, apply revisions with `python -m alembic upgrade head`.
 
 Users own carts and orders. A dietary profile is one-to-one with its user. Cart items
 retain unit-price snapshots; cart content changes increment an optimistic-lock version.
 Each order line retains the source dish ID plus name and price snapshots for history.
 Order confirmations carry user/cart ownership, cart version and JSON snapshot/hash,
 expiry, and consumed time. A conditional database update validates and consumes a
-matching confirmation atomically; order placement remains a later phase.
+matching confirmation atomically. Order placement consumes the confirmation in the
+same transaction that creates order snapshots and checks out the cart. Orders use the
+lifecycle `PLACED`, `ACCEPTED`, `PREPARING`, `OUT_FOR_DELIVERY`, and `DELIVERED`, with
+`CANCELLED` allowed only from `PLACED`. Tracking and cancellation queries are scoped
+to the authenticated user. Preview confirmations bind validated delivery coordinates;
+placement accepts only the confirmation ID and uses those stored coordinates. Tracking
+requests run at most one due simulator transition; cancelled and delivered orders are
+terminal. Preparation assumes dishes are prepared in parallel, so the longest ordered
+dish preparation time determines the prep phase. Travel ETA uses haversine distance
+multiplied by a 1.3 road-detour factor and an assumed average urban delivery speed of
+25 km/h, rounded up to whole minutes. For PLACED and ACCEPTED orders, ETA is the initial
+preparation plus travel estimate; during PREPARING it is remaining preparation plus
+travel, and during OUT_FOR_DELIVERY it is remaining travel. CANCELLED and DELIVERED
+orders have no ETA. Legacy orders without delivery coordinates have no ETA and cannot
+advance to delivery.
+A restaurant status simulator is not part of this phase.
 
 The FastAPI application retains its health endpoint and now provides the Phase 3A
 evaluation-token route. JWTs use HS256 with a required random signing secret, expiry,
 issuer, and audience checks. Only a UUID user subject and standard validation claims
 are included; dietary and personal profile data stays in PostgreSQL. Authenticated
-requests resolve the active user from the verified token. Future data routes must
-scope reads and writes by that authenticated user's ID.
+requests resolve the active user from the verified token. Data routes scope reads and
+writes by that authenticated user's ID.
 
-MCP tools, the agent, and order placement remain outside the implemented scope.
+MCP tools and the agent remain outside the implemented scope.

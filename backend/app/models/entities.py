@@ -231,7 +231,10 @@ class Order(TimestampMixin, Base):
 
     __tablename__ = "orders"
     __table_args__ = (
-        CheckConstraint("status IN ('draft', 'pending', 'confirmed', 'cancelled')", name="status_allowed"),
+        CheckConstraint(
+            "status IN ('PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED')",
+            name="status_allowed",
+        ),
         CheckConstraint("subtotal >= 0", name="subtotal_nonnegative"),
         CheckConstraint("delivery_fee >= 0", name="delivery_fee_nonnegative"),
         CheckConstraint("tax >= 0", name="tax_nonnegative"),
@@ -247,7 +250,7 @@ class Order(TimestampMixin, Base):
     restaurant_id: Mapped[str] = mapped_column(
         String(4), ForeignKey("restaurants.id", ondelete="RESTRICT"), nullable=False
     )
-    status: Mapped[str] = mapped_column(String(20), nullable=False, default="draft", server_default="draft")
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="PLACED", server_default="PLACED")
     delivery_address_snapshot: Mapped[dict[str, Any] | None] = mapped_column(MutableDict.as_mutable(JSON))
     subtotal: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False, default=Decimal("0.00"))
     delivery_fee: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False, default=Decimal("0.00"))
