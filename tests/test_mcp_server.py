@@ -53,6 +53,7 @@ async def test_official_client_initializes_over_streamable_http() -> None:
         "view_cart",
         "preview_order",
         "place_order",
+        "track_order",
     ]
     assert all("user_id" not in tool.input_schema["properties"] for tool in tools.tools)
 
@@ -211,6 +212,32 @@ async def _call_place_order_tool(
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     return await session.call_tool("place_order", arguments or {})
+
+
+async def _call_track_order_tool(
+    *,
+    authorization: str | None,
+    arguments: dict[str, object] | None = None,
+):
+    """Call the real track_order tool over Streamable HTTP."""
+    test_app = create_app()
+    transport = httpx2.ASGITransport(app=test_app)
+    headers = {"Authorization": authorization} if authorization is not None else {}
+    async with test_app.router.lifespan_context(test_app):
+        async with httpx2.AsyncClient(
+            transport=transport,
+            base_url="http://127.0.0.1:8001",
+            headers=headers,
+            timeout=10,
+        ) as http_client:
+            async with streamable_http_client(
+                "http://127.0.0.1:8001/mcp",
+                http_client=http_client,
+                terminate_on_close=False,
+            ) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    return await session.call_tool("track_order", arguments or {})
 
 
 @pytest.mark.anyio
@@ -1650,6 +1677,217 @@ async def test_place_order_isolates_concurrent_request_tokens(monkeypatch) -> No
     assert second_result.is_error is False
     assert "11111111-1111-4111-8111-111111111111" in first_result.content[0].text
     assert "22222222-2222-4222-8222-222222222222" in second_result.content[0].text
+
+
+@pytest.mark.anyio
+async def test_track_order_forwards_exact_endpoint_and_returns_response(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    order_id = "d5b109ce-ea89-4b08-ae6a-46a2fbe0c233"
+    tracking = {
+        "id": order_id,
+        "status": "PREPARING",
+        "restaurant": {"id": "R001", "name": "Bengaluru Veg"},
+        "items": [{"dish_id": "D0001", "dish_name_snapshot": "Dosa", "quantity": 1}],
+        "subtotal": "250.00",
+        "delivery_fee": "0.00",
+        "tax": "0.00",
+        "total": "250.00",
+        "currency": "INR",
+        "created_at": "2026-12-24T10:00:00Z",
+        "updated_at": "2026-12-24T10:02:00Z",
+        "eta_minutes": 18,
+    }
+    received: list[httpx2.Request] = []
+
+    async def commerce_api(request: httpx2.Request) -> httpx2.Response:
+        received.append(request)
+        return httpx2.Response(200, json=tracking)
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    authorization = "bEaReR tracking.user.token"
+    result = await _call_track_order_tool(
+        authorization=authorization,
+        arguments={"order_id": order_id},
+    )
+
+    assert result.is_error is False
+    assert order_id in result.content[0].text
+    assert "PREPARING" in result.content[0].text
+    assert "18" in result.content[0].text
+    assert len(received) == 1
+    assert received[0].method == "GET"
+    assert received[0].url.path == f"/api/orders/{order_id}"
+    assert received[0].headers["authorization"] == authorization
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {},
+        {"order_id": "not-a-uuid"},
+        {"order_id": "d5b109ce-ea89-4b08-ae6a-46a2fbe0c233", "user_id": "someone-else"},
+    ],
+)
+async def test_track_order_rejects_invalid_or_extra_arguments_before_commerce(
+    monkeypatch,
+    arguments: dict[str, object],
+) -> None:
+    from mcp_server import server as server_module
+
+    def unexpected_client():
+        pytest.fail("Invalid or extra tracking arguments must not reach Commerce")
+
+    monkeypatch.setattr(server_module, "get_commerce_client", unexpected_client)
+    result = await _call_track_order_tool(
+        authorization="Bearer valid.tracking.token",
+        arguments=arguments,
+    )
+
+    assert result.is_error is True
+
+
+@pytest.mark.anyio
+async def test_track_order_missing_malformed_and_invalid_auth_are_safe(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    order_id = "d5b109ce-ea89-4b08-ae6a-46a2fbe0c233"
+
+    def unexpected_client():
+        pytest.fail("Missing or malformed credentials must fail before Commerce")
+
+    monkeypatch.setattr(server_module, "get_commerce_client", unexpected_client)
+    for authorization in (None, "Basic abc", "Bearer", "Bearer token with-space"):
+        result = await _call_track_order_tool(
+            authorization=authorization,
+            arguments={"order_id": order_id},
+        )
+        assert result.is_error is True
+        assert "bearer token" in result.content[0].text.lower()
+
+    async def commerce_api(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(401, json={"detail": "private JWT details"})
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    result = await _call_track_order_tool(
+        authorization="Bearer invalid.tracking.token",
+        arguments={"order_id": order_id},
+    )
+    assert result.is_error is True
+    assert "Authentication failed" in result.content[0].text
+    assert "private JWT details" not in result.content[0].text
+    assert "invalid.tracking.token" not in result.content[0].text
+
+
+@pytest.mark.anyio
+async def test_track_order_hides_upstream_http_json_and_connection_errors(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    requests: list[httpx2.Request] = []
+
+    async def commerce_api(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        if request.url.path.endswith("/404"):
+            return httpx2.Response(404, text="private order ownership details")
+        if request.url.path.endswith("/500"):
+            return httpx2.Response(500, text="private database details")
+        if request.url.path.endswith("/201"):
+            return httpx2.Response(200, text="private response body")
+        raise httpx2.ConnectError("private host and token details", request=request)
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    error_results = []
+    for order_id in ("404", "500", "201", "001"):
+        error_results.append(
+            await _call_track_order_tool(
+                authorization="Bearer tracking-secret",
+                arguments={"order_id": f"00000000-0000-4000-8000-000000000{order_id}"},
+            )
+        )
+
+    assert all(result.is_error for result in error_results)
+    combined = " ".join(result.content[0].text for result in error_results)
+    assert "private order ownership details" not in combined
+    assert "private database details" not in combined
+    assert "private response body" not in combined
+    assert "private host" not in combined
+    assert "tracking-secret" not in combined
+    assert len(requests) == 4
+
+
+@pytest.mark.anyio
+async def test_track_order_isolates_concurrent_tokens_and_responses(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    first_token = "Bearer tracking.user.one"
+    second_token = "Bearer tracking.user.two"
+    first_id = "11111111-1111-4111-8111-111111111111"
+    second_id = "22222222-2222-4222-8222-222222222222"
+    received: list[tuple[str, str]] = []
+
+    async def commerce_api(request: httpx2.Request) -> httpx2.Response:
+        authorization = request.headers["authorization"]
+        order_id = request.url.path.rsplit("/", 1)[-1]
+        received.append((authorization, order_id))
+        await asyncio.sleep(0.01)
+        return httpx2.Response(200, json={"id": order_id, "status": "ACCEPTED"})
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    test_app = create_app()
+    transport = httpx2.ASGITransport(app=test_app)
+
+    async def call_with_token(token: str, order_id: str):
+        async with httpx2.AsyncClient(
+            transport=transport,
+            base_url="http://127.0.0.1:8001",
+            headers={"Authorization": token},
+            timeout=10,
+        ) as http_client:
+            async with streamable_http_client(
+                "http://127.0.0.1:8001/mcp",
+                http_client=http_client,
+                terminate_on_close=False,
+            ) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    return await session.call_tool("track_order", {"order_id": order_id})
+
+    async with test_app.router.lifespan_context(test_app):
+        first_result, second_result = await asyncio.gather(
+            call_with_token(first_token, first_id),
+            call_with_token(second_token, second_id),
+        )
+
+    assert set(received) == {(first_token, first_id), (second_token, second_id)}
+    assert first_result.is_error is False
+    assert second_result.is_error is False
+    assert first_id in first_result.content[0].text
+    assert second_id in second_result.content[0].text
 
 
 def test_bearer_header_is_forwarded_without_normalizing_value() -> None:

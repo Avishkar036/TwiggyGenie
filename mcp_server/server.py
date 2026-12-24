@@ -45,6 +45,7 @@ _TOOL_ARGUMENTS = {
         "high_value_confirmed",
     },
     "place_order": {"confirmation_id"},
+    "track_order": {"order_id"},
 }
 
 
@@ -428,6 +429,52 @@ def create_app():
             raise ToolError("Commerce API returned an invalid order response.") from None
         if not isinstance(payload, dict):
             raise ToolError("Commerce API returned an invalid order response.")
+        return payload
+
+    @mcp_server.tool(
+        name="track_order",
+        description=(
+            "Retrieve and track one order through the authenticated Commerce API. "
+            "Provide the UUID order_id. Commerce checks ownership and calculates order "
+            "status transitions and ETA; this tool only forwards the request and response."
+        ),
+    )
+    async def track_order(
+        ctx: Context,
+        order_id: UUID,
+    ) -> dict[str, Any]:
+        """Return Commerce's tracking response without local status or ETA logic."""
+        try:
+            authorization = extract_bearer_authorization(ctx.headers or {})
+        except MissingBearerCredentialsError:
+            raise ToolError("Authentication required. Provide a valid bearer token.") from None
+
+        try:
+            response = await get_commerce_client().request(
+                "GET",
+                f"/api/orders/{order_id}",
+                authorization=authorization,
+            )
+        except httpx2.HTTPError:
+            raise ToolError("Order tracking is temporarily unavailable.") from None
+
+        if response.status_code == 401:
+            raise ToolError("Authentication failed. Provide a valid bearer token.")
+        if response.status_code == 403:
+            raise ToolError("You are not authorized to view this order.")
+        if response.status_code == 404:
+            raise ToolError("Order not found.")
+        if response.status_code >= 500:
+            raise ToolError("Order tracking is temporarily unavailable.")
+        if response.status_code >= 300:
+            raise ToolError(f"Order tracking was rejected (HTTP {response.status_code}).")
+
+        try:
+            payload = response.json()
+        except (ValueError, TypeError):
+            raise ToolError("Commerce API returned an invalid order tracking response.") from None
+        if not isinstance(payload, dict):
+            raise ToolError("Commerce API returned an invalid order tracking response.")
         return payload
 
     @mcp_server.custom_route("/health", methods=["GET"], name="health")
