@@ -2,6 +2,7 @@
 
 from decimal import Decimal
 from typing import Any, Annotated, Literal
+from uuid import UUID
 
 import httpx2
 from mcp.server.mcpserver import Context, MCPServer
@@ -43,6 +44,7 @@ _TOOL_ARGUMENTS = {
         "delivery_longitude",
         "high_value_confirmed",
     },
+    "place_order": {"confirmation_id"},
 }
 
 
@@ -376,6 +378,56 @@ def create_app():
             raise ToolError("Commerce API returned an invalid order preview response.") from None
         if not isinstance(payload, dict):
             raise ToolError("Commerce API returned an invalid order preview response.")
+        return payload
+
+    @mcp_server.tool(
+        name="place_order",
+        description=(
+            "Place an order using a backend-issued confirmation ID from a successful "
+            "Commerce order preview. Commerce validates ownership, expiry, cart version "
+            "and snapshot, consumes the confirmation once, and atomically places the order."
+        ),
+    )
+    async def place_order(
+        ctx: Context,
+        confirmation_id: UUID,
+    ) -> dict[str, Any]:
+        """Forward a backend confirmation ID to Commerce for atomic order placement."""
+        try:
+            authorization = extract_bearer_authorization(ctx.headers or {})
+        except MissingBearerCredentialsError:
+            raise ToolError("Authentication required. Provide a valid bearer token.") from None
+
+        try:
+            response = await get_commerce_client().request(
+                "POST",
+                "/api/orders",
+                authorization=authorization,
+                json={"confirmation_id": str(confirmation_id)},
+            )
+        except httpx2.HTTPError:
+            # Do not retry: after a network failure, placement may have succeeded.
+            raise ToolError("Order placement could not be confirmed; check order status before retrying.") from None
+
+        if response.status_code == 401:
+            raise ToolError("Authentication failed. Provide a valid bearer token.")
+        if response.status_code == 403:
+            raise ToolError("You are not authorized to place this order.")
+        if response.status_code == 409:
+            raise ToolError("The confirmation is invalid, expired, used, or no longer matches the cart.")
+        if response.status_code == 422:
+            raise ToolError("The order confirmation is invalid.")
+        if response.status_code >= 500:
+            raise ToolError("Order placement could not be confirmed; check order status before retrying.")
+        if response.status_code >= 300:
+            raise ToolError(f"Order placement was rejected (HTTP {response.status_code}).")
+
+        try:
+            payload = response.json()
+        except (ValueError, TypeError):
+            raise ToolError("Commerce API returned an invalid order response.") from None
+        if not isinstance(payload, dict):
+            raise ToolError("Commerce API returned an invalid order response.")
         return payload
 
     @mcp_server.custom_route("/health", methods=["GET"], name="health")
