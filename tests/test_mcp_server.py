@@ -54,6 +54,7 @@ async def test_official_client_initializes_over_streamable_http() -> None:
         "preview_order",
         "place_order",
         "track_order",
+        "cancel_order",
     ]
     assert all("user_id" not in tool.input_schema["properties"] for tool in tools.tools)
 
@@ -238,6 +239,32 @@ async def _call_track_order_tool(
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     return await session.call_tool("track_order", arguments or {})
+
+
+async def _call_cancel_order_tool(
+    *,
+    authorization: str | None,
+    arguments: dict[str, object] | None = None,
+):
+    """Call the registered cancel_order tool over Streamable HTTP."""
+    test_app = create_app()
+    transport = httpx2.ASGITransport(app=test_app)
+    headers = {"Authorization": authorization} if authorization is not None else {}
+    async with test_app.router.lifespan_context(test_app):
+        async with httpx2.AsyncClient(
+            transport=transport,
+            base_url="http://127.0.0.1:8001",
+            headers=headers,
+            timeout=10,
+        ) as http_client:
+            async with streamable_http_client(
+                "http://127.0.0.1:8001/mcp",
+                http_client=http_client,
+                terminate_on_close=False,
+            ) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    return await session.call_tool("cancel_order", arguments or {})
 
 
 @pytest.mark.anyio
@@ -1888,6 +1915,227 @@ async def test_track_order_isolates_concurrent_tokens_and_responses(monkeypatch)
     assert second_result.is_error is False
     assert first_id in first_result.content[0].text
     assert second_id in second_result.content[0].text
+
+
+@pytest.mark.anyio
+async def test_cancel_order_forwards_exact_endpoint_and_returns_response_unchanged(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    order_id = "d5b109ce-ea89-4b08-ae6a-46a2fbe0c233"
+    cancellation = {
+        "id": order_id,
+        "status": "CANCELLED",
+        "restaurant": {"id": "R001", "name": "Bengaluru Veg"},
+        "items": [{"dish_id": "D0001", "dish_name_snapshot": "Dosa", "quantity": 1}],
+        "subtotal": "250.00",
+        "delivery_fee": "0.00",
+        "tax": "0.00",
+        "total": "250.00",
+        "currency": "INR",
+        "created_at": "2026-12-24T10:00:00Z",
+        "updated_at": "2026-12-24T10:02:00Z",
+        "eta_minutes": None,
+    }
+    received: list[httpx2.Request] = []
+
+    async def commerce_api(request: httpx2.Request) -> httpx2.Response:
+        received.append(request)
+        return httpx2.Response(200, json=cancellation)
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    authorization = "bEaReR cancel.user.token"
+    result = await _call_cancel_order_tool(
+        authorization=authorization,
+        arguments={"order_id": order_id},
+    )
+
+    assert result.is_error is False
+    assert json.loads(result.content[0].text) == cancellation
+    assert len(received) == 1
+    assert received[0].method == "POST"
+    assert received[0].url.path == f"/api/orders/{order_id}/cancel"
+    assert received[0].headers["authorization"] == authorization
+    assert received[0].content == b""
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {},
+        {"order_id": "not-a-uuid"},
+        {"order_id": "d5b109ce-ea89-4b08-ae6a-46a2fbe0c233", "user_id": "someone-else"},
+        {"order_id": "d5b109ce-ea89-4b08-ae6a-46a2fbe0c233", "reason": "changed mind"},
+    ],
+)
+async def test_cancel_order_rejects_invalid_or_extra_arguments_before_commerce(
+    monkeypatch,
+    arguments: dict[str, object],
+) -> None:
+    from mcp_server import server as server_module
+
+    def unexpected_client():
+        pytest.fail("Invalid or extra cancellation arguments must not reach Commerce")
+
+    monkeypatch.setattr(server_module, "get_commerce_client", unexpected_client)
+    result = await _call_cancel_order_tool(
+        authorization="Bearer valid.cancel.token",
+        arguments=arguments,
+    )
+
+    assert result.is_error is True
+
+
+@pytest.mark.anyio
+async def test_cancel_order_authentication_fails_closed_and_hides_invalid_token_details(
+    monkeypatch,
+) -> None:
+    from mcp_server import server as server_module
+
+    order_id = "d5b109ce-ea89-4b08-ae6a-46a2fbe0c233"
+
+    def unexpected_client():
+        pytest.fail("Missing or malformed credentials must fail before Commerce")
+
+    monkeypatch.setattr(server_module, "get_commerce_client", unexpected_client)
+    for authorization in (None, "Basic abc", "Bearer", "Bearer token with-space"):
+        result = await _call_cancel_order_tool(
+            authorization=authorization,
+            arguments={"order_id": order_id},
+        )
+        assert result.is_error is True
+        assert "bearer token" in result.content[0].text.lower()
+
+    async def unauthorized(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(401, json={"detail": "private expired JWT"})
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(unauthorized)
+        ),
+    )
+    result = await _call_cancel_order_tool(
+        authorization="Bearer invalid.expired.cancel.token",
+        arguments={"order_id": order_id},
+    )
+    assert result.is_error is True
+    assert "Authentication failed" in result.content[0].text
+    assert "private expired JWT" not in result.content[0].text
+    assert "invalid.expired.cancel.token" not in result.content[0].text
+
+
+@pytest.mark.anyio
+async def test_cancel_order_safely_handles_business_http_json_and_connection_failures(
+    monkeypatch,
+) -> None:
+    from mcp_server import server as server_module
+
+    requests: list[httpx2.Request] = []
+
+    async def commerce_api(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        order_path_id = request.url.path.split("/")[-2]
+        if order_path_id.endswith("409"):
+            return httpx2.Response(409, json={"detail": "private current order status"})
+        if order_path_id.endswith("500"):
+            return httpx2.Response(500, text="private database traceback")
+        if order_path_id.endswith("201"):
+            return httpx2.Response(200, text="private invalid response body")
+        raise httpx2.ConnectError("private host and bearer token details", request=request)
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    results = []
+    for suffix in ("409", "500", "201", "001"):
+        order_id = f"00000000-0000-4000-8000-000000000{suffix}"
+        results.append(
+            await _call_cancel_order_tool(
+                authorization="Bearer cancel-secret",
+                arguments={"order_id": order_id},
+            )
+        )
+
+    assert all(result.is_error for result in results)
+    assert "cannot be cancelled" in results[0].content[0].text
+    combined = " ".join(result.content[0].text for result in results)
+    for private_detail in (
+        "private current order status",
+        "private database traceback",
+        "private invalid response body",
+        "private host",
+        "cancel-secret",
+    ):
+        assert private_detail not in combined
+    assert len(requests) == 4  # One attempt per invocation; cancellation is never retried.
+
+
+@pytest.mark.anyio
+async def test_cancel_order_isolates_concurrent_tokens_and_responses(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    first_token = "Bearer cancel.user.one"
+    second_token = "Bearer cancel.user.two"
+    first_id = "11111111-1111-4111-8111-111111111111"
+    second_id = "22222222-2222-4222-8222-222222222222"
+    received: list[tuple[str, str]] = []
+
+    async def commerce_api(request: httpx2.Request) -> httpx2.Response:
+        authorization = request.headers["authorization"]
+        order_id = request.url.path.split("/")[-2]
+        received.append((authorization, order_id))
+        await asyncio.sleep(0.01)
+        return httpx2.Response(200, json={"id": order_id, "status": "CANCELLED"})
+
+    monkeypatch.setattr(
+        server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient(
+            "http://commerce.test", transport=httpx2.MockTransport(commerce_api)
+        ),
+    )
+    test_app = create_app()
+    transport = httpx2.ASGITransport(app=test_app)
+
+    async def call_with_token(token: str, order_id: str):
+        async with httpx2.AsyncClient(
+            transport=transport,
+            base_url="http://127.0.0.1:8001",
+            headers={"Authorization": token},
+            timeout=10,
+        ) as http_client:
+            async with streamable_http_client(
+                "http://127.0.0.1:8001/mcp",
+                http_client=http_client,
+                terminate_on_close=False,
+            ) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    return await session.call_tool("cancel_order", {"order_id": order_id})
+
+    async with test_app.router.lifespan_context(test_app):
+        first_result, second_result = await asyncio.gather(
+            call_with_token(first_token, first_id),
+            call_with_token(second_token, second_id),
+        )
+
+    assert set(received) == {(first_token, first_id), (second_token, second_id)}
+    assert first_result.is_error is False
+    assert second_result.is_error is False
+    assert json.loads(first_result.content[0].text) == {"id": first_id, "status": "CANCELLED"}
+    assert json.loads(second_result.content[0].text) == {"id": second_id, "status": "CANCELLED"}
 
 
 def test_bearer_header_is_forwarded_without_normalizing_value() -> None:
