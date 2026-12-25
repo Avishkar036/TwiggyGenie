@@ -3,7 +3,6 @@
 import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from pathlib import Path
 
 import pytest
 from sqlalchemy import inspect, select
@@ -29,9 +28,6 @@ from backend.app.services.order_confirmations import (
     issue_confirmation,
 )
 from backend.scripts.import_dataset import import_catalog
-
-DATASET_DIR = Path(__file__).resolve().parents[1] / "twiggy_genie_v1"
-
 
 @pytest.fixture
 def db_session():
@@ -296,20 +292,53 @@ def test_confirmation_composite_foreign_key_enforces_cart_owner(db_session) -> N
     db_session.rollback()
 
 
-def test_dataset_import_preserves_ids_references_and_is_idempotent(db_session) -> None:
-    source_restaurants = json.loads((DATASET_DIR / "restaurants.json").read_text(encoding="utf-8"))
-    source_dishes = json.loads((DATASET_DIR / "dishes.json").read_text(encoding="utf-8"))
+def test_dataset_import_preserves_ids_references_and_is_idempotent(db_session, tmp_path) -> None:
+    dataset_dir = tmp_path / "synthetic_catalog"
+    dataset_dir.mkdir()
+    source_restaurants = [
+        {
+            "id": "R901", "name": "Fixture Kitchen", "city": "Pune",
+            "cuisine": "Test cuisine", "description": "Synthetic test fixture",
+            "lat": "18.5204", "lng": "73.8567", "rating": "4.2",
+            "open_hours": "10:00-22:00", "is_open": True, "price_band": 2,
+        },
+        {
+            "id": "R902", "name": "Second Fixture", "city": "Nashik",
+            "cuisine": "Another test cuisine", "description": "Synthetic test fixture",
+            "lat": "19.9975", "lng": "73.7898", "rating": "4.0",
+            "open_hours": "11:00-21:00", "is_open": False, "price_band": 1,
+        },
+    ]
+    source_dishes = [
+        {
+            "id": "D9001", "restaurant_id": "R901", "name": "Fixture Dosa",
+            "veg_type": "veg", "jain_friendly": False, "spice_level": 1,
+            "allergens": ["dairy"], "price": "123.45", "prep_minutes": 12,
+            "rating": "4.1",
+        },
+        {
+            "id": "D9002", "restaurant_id": "R902", "name": "Fixture Curry",
+            "veg_type": "egg", "jain_friendly": True, "spice_level": 2,
+            "allergens": [], "price": "210.00", "prep_minutes": 18,
+            "rating": "3.9",
+        },
+    ]
+    (dataset_dir / "restaurants.json").write_text(json.dumps(source_restaurants), encoding="utf-8")
+    (dataset_dir / "dishes.json").write_text(json.dumps(source_dishes), encoding="utf-8")
 
-    first_run = import_catalog(db_session, DATASET_DIR)
+    first_run = import_catalog(db_session, dataset_dir)
     db_session.commit()
-    second_run = import_catalog(db_session, DATASET_DIR)
+    second_run = import_catalog(db_session, dataset_dir)
     db_session.commit()
 
     assert first_run == {
-        "source_restaurants": 120, "source_dishes": 3000,
-        "restaurants": 120, "dishes": 3000, "unresolved_dish_restaurants": 0,
+        "source_restaurants": 2, "source_dishes": 2,
+        "restaurants": 2, "dishes": 2, "unresolved_dish_restaurants": 0,
     }
     assert second_run == first_run
     assert set(db_session.scalars(select(Restaurant.id))) == {row["id"] for row in source_restaurants}
     assert set(db_session.scalars(select(Dish.id))) == {row["id"] for row in source_dishes}
-    assert db_session.scalar(select(Dish.spice_level).where(Dish.id == "D0001")) == source_dishes[0]["spice_level"]
+    assert {
+        dish.id: dish.restaurant_id for dish in db_session.scalars(select(Dish))
+    } == {row["id"]: row["restaurant_id"] for row in source_dishes}
+    assert db_session.scalar(select(Dish.spice_level).where(Dish.id == "D9001")) == source_dishes[0]["spice_level"]

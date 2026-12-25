@@ -99,7 +99,7 @@ def advance_order_once(order: Order, *, now: datetime | None = None) -> bool:
     elif order.status == "ACCEPTED":
         next_status = "PREPARING"
     elif order.status == "PREPARING":
-        preparation_minutes = order_eta_minutes(order)
+        preparation_minutes = order_eta_minutes(order, now=checked_at)
         if preparation_minutes is None:
             return False
         travel_minutes = travel_time_minutes(
