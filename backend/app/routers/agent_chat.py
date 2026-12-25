@@ -1,0 +1,425 @@
+"""Authenticated, single-turn conversational agent endpoint."""
+
+from __future__ import annotations
+
+from typing import Any
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from fastapi.responses import JSONResponse, Response
+from fastapi.routing import APIRoute
+from sqlalchemy import update
+from sqlalchemy.orm import Session
+
+from backend.app.auth import get_auth_settings, get_current_user
+from backend.app.config import Settings
+from backend.app.database import get_db
+from backend.app.models import ConversationTurn, User
+from backend.app.services.conversation_sessions import (
+    ConversationSessionNotFound,
+    ConversationSessionVersionConflict,
+    create_conversation_session,
+    deserialize_conversation_state,
+    load_conversation_session,
+    save_conversation_state,
+    serialize_conversation_state,
+)
+from backend.app.services.conversation_turns import (
+    ConversationSessionTurnClaimConflict,
+    ConversationTurnAlreadyExists,
+    ConversationTurnExecutionStartConflict,
+    ConversationTurnFingerprintConflict,
+    ConversationTurnReconciliationConflict,
+    ConversationTurnNotFound,
+    InvalidConversationTurn,
+    canonicalize_idempotency_key,
+    claim_conversation_session_turn,
+    fingerprint_chat_request,
+    load_conversation_turn_for_request,
+    mark_conversation_turn_execution_started,
+    mark_conversation_turn_uncertain,
+    release_conversation_session_turn_claim_in_transaction,
+    release_unstarted_conversation_turn,
+    reserve_conversation_turn,
+    validate_completed_response,
+)
+
+class SanitizedChatRoute(APIRoute):
+    """Hide rejected input values for requests handled by the chat router only."""
+
+    def get_route_handler(self):
+        original_handler = super().get_route_handler()
+
+        async def sanitized_handler(request: Request) -> Response:
+            try:
+                return await original_handler(request)
+            except RequestValidationError:
+                # Do not inspect or serialize the exception: it can contain raw
+                # body/header values such as credentials or trusted config.
+                return JSONResponse(status_code=422, content={"detail": "Invalid chat request"})
+
+        return sanitized_handler
+
+
+router = APIRouter(prefix="/api/agent", tags=["agent"], route_class=SanitizedChatRoute)
+
+
+def create_agent_graph() -> Any:
+    """Load the optional agent runtime only when the chat endpoint is used."""
+    from agent.graph import create_agent_graph as build_graph
+
+    return build_graph()
+
+
+def _same_history_message(actual: Any, expected: Any) -> bool:
+    """Compare persisted message identity and semantics across graph execution."""
+    return all(
+        getattr(actual, field, None) == getattr(expected, field, None)
+        for field in ("type", "id", "content", "tool_calls", "tool_call_id", "name")
+    )
+
+
+def _has_replayed_message_identity(messages: list[Any] | tuple[Any, ...], prefix_length: int) -> bool:
+    """Reject repeated message IDs without treating repeated text as a replay."""
+    prefix_ids = [getattr(message, "id", None) for message in messages[:prefix_length]]
+    if any(not isinstance(message_id, str) or not message_id for message_id in prefix_ids):
+        return True
+    seen = set(prefix_ids)
+    for message in messages[prefix_length:]:
+        message_id = getattr(message, "id", None)
+        # LangGraph's messages reducer normally assigns IDs. Assign one here for
+        # otherwise valid newly generated messages so later persisted turns have a
+        # durable identity. Existing IDs are never rewritten.
+        if message_id is None:
+            message_id = str(uuid4())
+            message.id = message_id
+        if not isinstance(message_id, str) or not message_id or message_id in seen:
+            return True
+        seen.add(message_id)
+    return False
+
+
+class AgentChatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    message: str = Field(min_length=1, max_length=20_000)
+    session_id: UUID | None = None
+
+    @field_validator("message")
+    @classmethod
+    def validate_message(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("message must not be empty")
+        return value
+
+
+class AgentChatResponse(BaseModel):
+    session_id: UUID
+    assistant_message: str
+    conversation_stage: str | None = None
+    pending_clarification_question: str | None = None
+    missing_required_information: list[str] = Field(default_factory=list)
+
+
+@router.post("/chat", response_model=AgentChatResponse)
+async def chat(
+    body: AgentChatRequest,
+    request: Request,
+    idempotency_key_header: str | None = Header(default=None, alias="Idempotency-Key"),
+    current_user: User = Depends(get_current_user),
+    settings: Settings = Depends(get_auth_settings),
+    db: Session = Depends(get_db),
+) -> AgentChatResponse:
+    """Run one authenticated turn in an owner-scoped persisted conversation."""
+    try:
+        if idempotency_key_header is None:
+            raise InvalidConversationTurn("A valid Idempotency-Key header is required.")
+        idempotency_key = canonicalize_idempotency_key(idempotency_key_header)
+    except InvalidConversationTurn:
+        raise HTTPException(
+            status_code=422,
+            detail="Idempotency-Key must be a valid UUID",
+        ) from None
+    turn = None
+    graph_started = False
+    execution_start_attempted = False
+    claim_acquired = False
+    try:
+        try:
+            request_fingerprint = fingerprint_chat_request(body.message, body.session_id)
+        except InvalidConversationTurn:
+            raise HTTPException(status_code=422, detail="Chat request is invalid") from None
+
+        # Completed requests replay their validated response before touching the
+        # session, claims, graph, MCP URL, or Commerce. In-progress and uncertain
+        # turns remain conflicts; an absent owner-scoped key proceeds to a fresh
+        # reservation, whose uniqueness check closes concurrent insert races.
+        try:
+            existing_turn = load_conversation_turn_for_request(
+                db,
+                user_id=current_user.id,
+                idempotency_key=idempotency_key,
+                request_fingerprint=request_fingerprint,
+            )
+        except ConversationTurnNotFound:
+            existing_turn = None
+        if existing_turn is not None:
+            if existing_turn.status == "COMPLETED":
+                # load_conversation_turn_for_request already validates the full
+                # strict snapshot and checks that its session matches the ledger.
+                saved_response = validate_completed_response(existing_turn.completed_response)
+                return AgentChatResponse.model_validate(saved_response)
+            raise ConversationTurnAlreadyExists(
+                "This request is already in progress or has completed."
+            )
+
+        if not settings.mcp_server_url:
+            raise HTTPException(status_code=503, detail="Agent service is not configured")
+        authorization = request.headers.get("authorization")
+        if not authorization:
+            # get_current_user normally rejects this first; retain a fail-closed check.
+            raise HTTPException(status_code=401, detail="Invalid or expired bearer token", headers={"WWW-Authenticate": "Bearer"})
+        from langchain_core.messages import HumanMessage
+        from agent.mcp_client import validate_mcp_url
+
+        validate_mcp_url(settings.mcp_server_url)
+        profile = current_user.dietary_profile
+        profile_city = profile.city if profile is not None else None
+        supported = {city.casefold(): city for city in settings.supported_cities}
+        validated_city = supported.get(profile_city.strip().casefold()) if isinstance(profile_city, str) else None
+        invocation_config: dict[str, Any] = {"configurable": {
+            "mcp_url": settings.mcp_server_url,
+            "authorization": authorization,
+            "supported_cities": settings.supported_cities,
+        }}
+        if validated_city:
+            invocation_config["configurable"]["trusted_profile_city"] = validated_city
+
+        if body.session_id is None:
+            state: dict[str, Any] = {"messages": []}
+            session_id = None
+            expected_version = None
+        else:
+            session = load_conversation_session(
+                db,
+                session_id=body.session_id,
+                user_id=current_user.id,
+                supported_cities=settings.supported_cities,
+            )
+            state = deserialize_conversation_state(
+                session.conversation_state,
+                supported_cities=settings.supported_cities,
+            )
+            session_id = session.id
+            expected_version = session.version
+
+        turn = reserve_conversation_turn(
+            db,
+            user_id=current_user.id,
+            idempotency_key=idempotency_key,
+            request_fingerprint=request_fingerprint,
+            session_id=session_id,
+        )
+        # reserve_conversation_turn commits the unique IN_PROGRESS row before any
+        # model or MCP execution. New-session requests keep null in the fingerprint.
+        if session_id is not None:
+            # Claim helper requires a clean Session; reservation committed above.
+            claim_conversation_session_turn(
+                db,
+                user_id=current_user.id,
+                session_id=session_id,
+                turn_id=turn.id,
+                expected_session_version=expected_version,
+            )
+            claim_acquired = True
+        state["messages"] = [
+            *state.get("messages", []),
+            HumanMessage(content=body.message, id=str(uuid4())),
+        ]
+
+        # Build the graph before committing the execution boundary. If runtime
+        # construction fails, no model or MCP execution was authorized and the
+        # unstarted reservation can be cleaned up safely.
+        graph = create_agent_graph()
+        execution_start_attempted = True
+        mark_conversation_turn_execution_started(
+            db, turn_id=turn.id, user_id=current_user.id
+        )
+        graph_started = True
+        result = await graph.ainvoke(state, config=invocation_config)
+        messages = result.get("messages", [])
+        input_messages = state["messages"]
+        if (
+            not isinstance(messages, (list, tuple))
+            or len(messages) < len(input_messages)
+            or any(not _same_history_message(actual, expected)
+                   for actual, expected in zip(messages[:len(input_messages)], input_messages))
+            or any(getattr(message, "type", None) == "human" for message in messages[len(input_messages):])
+            or _has_replayed_message_identity(messages, len(input_messages))
+        ):
+            raise ValueError("agent returned an invalid conversation history")
+        assistant = next((message.content for message in reversed(messages)
+                          if getattr(message, "type", None) == "ai" and isinstance(message.content, str)), None)
+        if assistant is None:
+            raise ValueError("assistant response missing")
+
+        # Validate before any save. In particular, preview calls containing delivery
+        # coordinates remain unpersistable, and a failed first turn creates no row.
+        serialize_conversation_state(result, supported_cities=settings.supported_cities)
+        if session_id is None:
+            session = create_conversation_session(
+                db,
+                user_id=current_user.id,
+                state=result,
+                supported_cities=settings.supported_cities,
+            )
+            session_id = session.id
+        else:
+            session = save_conversation_state(
+                db,
+                session_id=session_id,
+                user_id=current_user.id,
+                expected_version=expected_version,
+                state=result,
+                supported_cities=settings.supported_cities,
+            )
+        response = AgentChatResponse(
+            session_id=session_id,
+            assistant_message=assistant,
+            conversation_stage=result.get("conversation_stage"),
+            pending_clarification_question=result.get("pending_clarification_question"),
+            missing_required_information=result.get("missing_required_information", []),
+        )
+        # Session state and the completed response become durable in one commit.
+        # A success is returned only after both have been committed.
+        completed_snapshot = validate_completed_response(response.model_dump(mode="json"))
+        completed = db.execute(
+            update(ConversationTurn)
+            .where(
+                ConversationTurn.id == turn.id,
+                ConversationTurn.user_id == current_user.id,
+                ConversationTurn.status == "IN_PROGRESS",
+                ConversationTurn.execution_started_at.is_not(None),
+                ConversationTurn.completed_response.is_(None),
+            )
+            .values(
+                session_id=session_id,
+                completed_response=completed_snapshot,
+                status="COMPLETED",
+            )
+        )
+        if completed.rowcount != 1:
+            raise ConversationTurnReconciliationConflict(
+                "The conversation turn is no longer eligible for completion."
+            )
+        if claim_acquired and session_id is not None:
+            release_conversation_session_turn_claim_in_transaction(
+                db,
+                user_id=current_user.id,
+                session_id=session_id,
+                turn_id=turn.id,
+            )
+        db.commit()
+        return response
+    except (ConversationTurnAlreadyExists, ConversationTurnFingerprintConflict):
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This Idempotency-Key has already been used for a chat turn",
+        ) from None
+    except ConversationTurnExecutionStartConflict:
+        # The conditional marker transition did not occur. Remove only this
+        # request's still-unstarted row; release_unstarted also checks the null
+        # marker so it cannot delete a started turn.
+        db.rollback()
+        if turn is not None:
+            try:
+                release_unstarted_conversation_turn(
+                    db, turn_id=turn.id, user_id=current_user.id
+                )
+            except Exception:
+                db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Conversation turn is no longer available for execution",
+        ) from None
+    except ConversationTurnReconciliationConflict:
+        db.rollback()
+        # Reconciliation is terminal. The IN_PROGRESS-only uncertainty update
+        # cannot overwrite it, and the finalization rollback preserves whichever
+        # status and claim/audit transaction won.
+        if turn is not None and graph_started:
+            try:
+                mark_conversation_turn_uncertain(db, turn_id=turn.id, user_id=current_user.id)
+            except Exception:
+                db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Conversation turn is no longer available",
+        ) from None
+    except ConversationSessionTurnClaimConflict:
+        # A competing turn owns this session. The failed claim helper rolled back
+        # its transaction; remove only this request's unstarted reservation. The
+        # FK cascade can remove only a claim referencing this exact turn, never the
+        # other request's winning claim.
+        db.rollback()
+        if turn is not None and not graph_started and not execution_start_attempted:
+            try:
+                release_unstarted_conversation_turn(
+                    db, turn_id=turn.id, user_id=current_user.id
+                )
+            except Exception:
+                db.rollback()
+        elif turn is not None and (graph_started or execution_start_attempted):
+            try:
+                mark_conversation_turn_uncertain(db, turn_id=turn.id, user_id=current_user.id)
+            except Exception:
+                db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Agent service is temporarily unavailable",
+            ) from None
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Conversation session already has an active turn",
+        ) from None
+    except ConversationSessionNotFound:
+        db.rollback()
+        if turn is not None:
+            try:
+                if graph_started or execution_start_attempted:
+                    mark_conversation_turn_uncertain(db, turn_id=turn.id, user_id=current_user.id)
+                else:
+                    release_unstarted_conversation_turn(db, turn_id=turn.id, user_id=current_user.id)
+            except Exception:
+                db.rollback()
+            if graph_started or execution_start_attempted:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Agent service is temporarily unavailable",
+                ) from None
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail="Conversation session was not found") from None
+    except ConversationSessionVersionConflict:
+        db.rollback()
+        if turn is not None and (graph_started or execution_start_attempted):
+            try:
+                mark_conversation_turn_uncertain(db, turn_id=turn.id, user_id=current_user.id)
+            except Exception:
+                db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail="Conversation session was updated; submit the turn again") from None
+    except Exception:
+        db.rollback()
+        if turn is not None:
+            try:
+                if graph_started or execution_start_attempted:
+                    mark_conversation_turn_uncertain(db, turn_id=turn.id, user_id=current_user.id)
+                else:
+                    release_unstarted_conversation_turn(db, turn_id=turn.id, user_id=current_user.id)
+            except Exception:
+                # Keeping IN_PROGRESS is fail-closed: a duplicate remains blocked.
+                db.rollback()
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="Agent service is temporarily unavailable") from None

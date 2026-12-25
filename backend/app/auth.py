@@ -7,6 +7,7 @@ import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import ValidationError
+from pydantic_settings import SettingsError
 from sqlalchemy.orm import Session
 
 from backend.app.config import Settings, get_settings
@@ -21,7 +22,7 @@ def get_auth_settings() -> Settings:
     """Load validated settings or fail closed when JWT configuration is absent."""
     try:
         return get_settings()
-    except ValidationError as exc:
+    except (ValidationError, SettingsError) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Authentication is not configured",

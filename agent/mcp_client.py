@@ -37,7 +37,7 @@ def _validate_authorization(authorization: str) -> None:
         raise MCPClientArgumentError("A valid bearer Authorization header is required.")
 
 
-def _validate_mcp_url(mcp_url: str) -> None:
+def validate_mcp_url(mcp_url: str) -> None:
     """Reject endpoint URLs that could carry credentials or malformed hosts."""
     if not isinstance(mcp_url, str) or not mcp_url or any(char.isspace() for char in mcp_url):
         raise MCPClientArgumentError("A valid MCP HTTP or HTTPS URL is required.")
@@ -77,6 +77,7 @@ def _validate_mcp_url(mcp_url: str) -> None:
             ipaddress.IPv6Address(hostname)
         except ipaddress.AddressValueError:
             raise MCPClientArgumentError("A valid MCP HTTP or HTTPS URL is required.") from None
+
     else:
         ascii_hostname = hostname.encode("idna").decode("ascii").rstrip(".")
         labels = ascii_hostname.split(".")
@@ -93,6 +94,12 @@ def _validate_mcp_url(mcp_url: str) -> None:
             )
         ):
             raise MCPClientArgumentError("A valid MCP HTTP or HTTPS URL is required.")
+
+
+# Backwards-compatible private name retained for existing tests and callers.
+_validate_mcp_url = validate_mcp_url
+
+
 async def call_mcp_tool(
     mcp_url: str,
     authorization: str,
@@ -106,7 +113,7 @@ async def call_mcp_tool(
     The optional transport is intended for tests. The bearer value is attached only
     to this invocation's HTTP client and is never stored on module or client state.
     """
-    _validate_mcp_url(mcp_url)
+    validate_mcp_url(mcp_url)
     _validate_authorization(authorization)
     tool_arguments = dict(arguments or {})
     if "user_id" in tool_arguments:

@@ -17,6 +17,21 @@ class Settings(BaseSettings):
     jwt_access_token_expire_seconds: int = 1800
     jwt_issuer: str = "twiggy-genie-api"
     jwt_audience: str = "twiggy-genie-client"
+    mcp_server_url: str | None = None
+    supported_cities: tuple[str, ...] = ("Bengaluru", "Chennai", "Delhi", "Hyderabad", "Mumbai", "Pune")
+
+    @field_validator("supported_cities", mode="before")
+    @classmethod
+    def validate_supported_cities(cls, value: object) -> tuple[str, ...]:
+        if not isinstance(value, (tuple, list)) or not value:
+            raise ValueError("SUPPORTED_CITIES must be a nonempty list of city names")
+        if any(not isinstance(city, str) or not city.strip() for city in value):
+            raise ValueError("SUPPORTED_CITIES entries must be nonempty strings")
+        cities = tuple(city.strip() for city in value)
+        normalized = [city.casefold() for city in cities]
+        if len(normalized) != len(set(normalized)):
+            raise ValueError("SUPPORTED_CITIES entries must be unique")
+        return cities
 
     @field_validator("jwt_secret_key")
     @classmethod

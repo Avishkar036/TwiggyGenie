@@ -73,3 +73,181 @@ requests resolve the active user from the verified token. Data routes scope read
 writes by that authenticated user's ID.
 
 MCP tools and the agent remain outside the implemented scope.
+
+## Conversation session persistence (Phase 5C)
+
+Persisted conversation details use a strict allowlist (`city`, `cuisine`, and
+`dish_preference`). Tool-call arguments are checked against each executable tool's
+argument surface, and restaurant/menu/cart/order tool results are validated as
+customer-facing projections before storage. Preview calls remain unpersistable because
+their arguments contain delivery coordinates and their results contain confirmation
+authority. A future integration needs a safe, non-authoritative preview summary that
+can be persisted without delivery coordinates or a reusable confirmation ID.
+
+Only message content the application is permitted to retain should be saved. Persisted
+free-form text is untrusted and never proves a user's identity, location, authorization,
+or confirmation. Pattern checks can reject recognizable secrets and location strings,
+but cannot guarantee detection of unlabelled secrets or arbitrary address formats; a
+separate privacy and data-handling policy is required for that protection.
+
+The conversational graph intentionally excludes `track_order`: Commerce advances an
+order by one due lifecycle step when that endpoint is read, so replaying a chat turn
+could advance the order again. `view_cart` remains available, but Commerce creates an
+empty active cart when none exists. This is an idempotent-style write, not a side-effect-
+free read. Turn-level idempotency and per-session active-turn claims are enabled in
+the chat route for existing sessions. A competing turn receives 409 before graph
+execution. New-session requests have no session to claim and retain the existing
+reservation behavior.
+
+The `conversation_turns` table is the additive idempotency ledger used by the chat
+route. Its fingerprint is SHA-256 over canonical JSON containing the exact validated
+message and canonical optional session UUID. A completed matching turn replays its
+validated minimal response snapshot without invoking the graph or changing session
+state. In-progress and uncertain turns return conflict; a different fingerprint
+always conflicts. Session claims are held in `conversation_session_turn_claims`;
+SQLite tests do not prove PostgreSQL concurrent-reservation or claim behavior. A
+required UUID `Idempotency-Key` is canonicalized per authenticated user, and the
+unique database key prevents duplicate reservations.
+
+Before graph invocation, the route commits the turn's nullable
+`execution_started_at` marker. Failures before that durable transition may remove
+only the matching unstarted reservation. After the transition, any failure is
+treated as potentially executed: it is marked `UNCERTAIN` where possible, retained
+in the ledger, and never automatically replayed or deleted. The timestamp proves
+that execution was authorized to begin; it does not prove that an MCP operation
+occurred. An `IN_PROGRESS` row with a marker is potentially executed after a crash.
+No age-based release or retry is performed. Session-state persistence and the
+completed response snapshot are committed with the turn's `COMPLETED` status in
+one transaction; the route returns success only after that commit.
+
+Turn rows use a composite `(session_id, user_id)` foreign key so an attached
+conversation session must belong to the same user. Deleting a conversation
+session cascades deletion to its associated turn rows; deleting the user cascades
+both. This also removes the database records enforcing uniqueness for those
+idempotency keys, so a previously used key may be accepted again after its turn
+record is deleted. This is appropriate only as a temporary local-development
+design and does not guarantee permanent replay prevention. Before session deletion
+is enabled in a production-facing API, introduce a retention policy or owner-scoped
+idempotency tombstones that preserve replay protection for a defined period.
+Deleting a session must never be treated as proof that an earlier Commerce side
+effect was reversed.
+
+Revision `20261225_05` adds `conversation_session_turn_claims`. The claim table has
+one primary-keyed row per session, and composite foreign keys require the referenced
+turn, session, and user to match. Claim acquisition commits before graph/model/MCP
+execution. Successful session-state persistence, turn completion, and exact-match
+claim release commit atomically. If graph/tool execution fails, the turn becomes
+`UNCERTAIN` and its claim remains, blocking later turns. A process crash also leaves
+the claim held. Claims are never released based on age, and graph or MCP operations
+are never automatically retried. Explicit reconciliation of uncertain turns is future
+work.
+
+Revision `20261225_06` adds nullable `conversation_turns.execution_started_at`.
+Existing `IN_PROGRESS` rows are backfilled with their creation timestamp because
+they predate the marker and cannot be proven not to have reached graph or Commerce
+execution. A legacy `IN_PROGRESS` row with a null marker must still be treated
+conservatively as potentially executed; null alone is never permission to retry.
+The marker and, for existing sessions, the active claim are short, committed
+database transitions completed before network execution; no database transaction
+is held open across Groq/MCP.
+
+Revision `20261225_07` adds the terminal `RECONCILED` turn status and an
+append-only `conversation_turn_reconciliation_audits` record. Reconciliation is
+an internal service operation requiring an explicitly trusted operator ID,
+expected unresolved status, reason code, and opaque evidence reference. It
+atomically changes only that owner's exact `IN_PROGRESS` or `UNCERTAIN` turn,
+releases only a claim naming that same turn, and inserts the audit entry. The
+idempotency row and fingerprint remain; a reconciled key stays blocked and is
+never replayed or executed again. `RECONCILED` does not assert that a Commerce
+mutation succeeded or was undone, and it never creates a chat response.
+
+Reconciliation does not infer safety from an absent execution marker, including
+for legacy rows. The operator must establish that any in-flight process is no
+longer executing before invoking the internal service. There is no operator HTTP
+endpoint, automatic recovery, expiry, or model-granted authority. Audit reason
+and evidence are bounded identifiers rather than prompt/payload fields. The
+audit row restricts deletion of its turn, preserving its evidence; consequently,
+session/user cascades that would delete a reconciled turn are blocked until a
+separate retention policy is defined. This is intentional and needs operational
+retention planning before production use. Every supported SQLite application
+writer must use connections with `PRAGMA foreign_keys=ON`; the configured SQLAlchemy
+engine enables this on each connection. A direct SQLite writer with foreign-key
+enforcement disabled can bypass the turn-to-audit `RESTRICT` relationship, delete a
+turn, orphan its audit row, and make its idempotency key reusable. The append-only
+triggers still reject ordinary `UPDATE` and `DELETE` operations on audit rows, but
+they cannot independently prevent deletion of the referenced turn when SQLite
+foreign-key enforcement is disabled. PostgreSQL-specific concurrency and retention
+behavior have not yet been verified.
+
+The minimal completed-response snapshot has bounded fields and structural
+validation, but assistant text cannot be guaranteed free of arbitrary,
+unlabelled secrets or personal data. The snapshot is permitted application
+output, not a secret-detection boundary.
+
+The current Alembic history starts with order lifecycle revisions that assume the
+Commerce schema already exists. A fresh PostgreSQL database therefore needs a proper
+baseline schema migration before `alembic upgrade head` can be used as a complete
+installation path. Do not treat `create_all()` as a substitute for that migration.
+
+Revision `20261225_08` is a database foundation for future execution fencing; it is
+not connected to chat execution, MCP grants, or Commerce checks. It adds
+`conversation_sessions.execution_generation` (starting at zero) and
+`conversation_execution_fences`. An existing-session activation allocates the next
+session-scoped generation and stores one server-generated opaque execution ID,
+owner, turn, session, generation, and `ACTIVE` state in the same transaction as the
+turn's execution-start marker. A new-session reservation has no session claim or
+session generation domain yet, so its generation is 1 in a turn-scoped namespace;
+the unique turn and execution IDs keep that value distinct from other turns.
+No fence is backfilled. A legacy execution marker without a fence remains unresolved
+and grants no authority.
+
+The isolated service can check an exact owner/turn/session/execution-ID/generation
+tuple and conditionally transition an ACTIVE fence to `REVOKED` or `FINISHED`.
+The current chat route still uses only `execution_started_at`; it does not receive
+or forward the new identity. The existing internal reconciliation service revokes
+an associated active fence in the same transaction as reconciliation, claim release,
+and audit insertion. Future chat finalization must finish the fence in the same
+transaction as session state, completed response/status, and matching claim release.
+The schema does not yet prove that every ACTIVE fence retains a claim after
+activation, nor does it provide remote enforcement. No fence is a signed grant and
+no MCP header is introduced in this revision.
+Fence activation, claim release, and reconciliation now serialize on the same
+`conversation_sessions` row. Activation writes the row while allocating its
+generation; release and reconciliation first issue a conditional self-update of
+that row, then check/revoke the exact fence and conditionally remove the exact
+claim. Under PostgreSQL READ COMMITTED, the row write lock makes the later fence
+check observe the operation that committed first. Under SQLite, the write
+statement takes the database writer lock, so only one side can proceed at a time.
+If activation wins, release sees the ACTIVE fence and fails; if release wins,
+activation's conditional claim check fails. Reconciliation keeps fence revocation,
+turn status, exact claim release, and audit insertion in one transaction.
+Serialization failures or SQLite busy/locked failures must fail closed and are not
+automatically retried. Direct SQL writers that do not use this protocol remain
+outside the service boundary.
+
+The deterministic file-backed SQLite regression tests cover both activation-first
+and release-first overlap with separate sessions. They do not establish PostgreSQL
+behavior: a PostgreSQL integration test under READ COMMITTED is still required,
+including verification of row-lock ordering and serialization/deadlock failure
+handling before relying on this protocol in production.
+An ambiguous activation-commit failure must be treated as unresolved: a caller
+must not retry activation or graph execution and must inspect the exact turn/fence
+using a fresh database session.
+
+**WORK IN PROGRESS — not production-ready.** The service-level activation/release
+race is addressed by the shared session-row write serialization protocol above,
+but PostgreSQL behavior has not yet been integration-tested. External fence
+enforcement is still absent, and the chat route does not yet pass execution
+identities to MCP or Commerce. Do not treat this foundation as preventing a live
+worker from performing side effects after reconciliation.
+
+Later enforcement must cover every authenticated path that can trigger a local
+Commerce write: MCP calls and direct Commerce API calls to cart mutation
+(`add_to_cart`), `GET /api/cart` when it creates a missing cart, and
+`POST /api/orders/preview` when it creates an order confirmation. The check must be
+performed at the Commerce side-effect boundary in the same database transaction as
+the local write; a separate check in the chat route or MCP server would have a
+time-of-check/time-of-use race. Existing direct Commerce API behavior is intentionally
+unchanged, so compatibility and policy for calls without an execution fence must be
+decided before enforcement is enabled. Any external non-database side effect would
+need its own idempotency/fencing protocol because it cannot share this transaction.
