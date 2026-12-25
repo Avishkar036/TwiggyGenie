@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChatComposer } from './components/ChatComposer'
 import { ChatMessage } from './components/ChatMessage'
 import { ChatModeSelector } from './components/ChatModeSelector'
+import { RestaurantDiscovery } from './components/RestaurantDiscovery'
 import { Header } from './components/Header'
 import { Sidebar } from './components/Sidebar'
 import { WelcomeScreen } from './components/WelcomeScreen'
@@ -278,6 +279,7 @@ function App() {
               </p>
             </div>
           </div>
+          <RestaurantDiscovery mode={mode} />
         </section>
       </main>
     </div>

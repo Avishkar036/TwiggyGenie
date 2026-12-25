@@ -304,3 +304,22 @@ The chat graph's current executable tool allowlist is explicitly limited to
 `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, and `preview_order`.
 `place_order`, `cancel_order`, and `track_order` remain excluded from the current
 chat executable allowlist, including when the frontend is in Live mode.
+
+### Phase 6C.1 restaurant discovery UI
+
+The React app includes a collapsible restaurant discovery panel. In Demo mode
+it filters a separate, explicitly fictional fixture entirely in the browser;
+the labels disclaim the fixture and sample ratings as non-factual. In Live mode
+the panel shows an unavailable state and never reuses fictional fixture rows.
+Neither mode in this panel calls the backend, and the existing chat/API flow is
+unchanged. Loading and error components are present for a later integration but
+are not connected to a request path.
+
+The frontend's API types mirror the current authenticated Commerce
+`GET /api/restaurants` contract: optional query fields are `city`, `cuisine`,
+`veg_available`, `min_rating`, `skip`, and `limit`; each `RestaurantRead` has
+`id`, `name`, `city`, `cuisine`, `description`, `lat`, `lng`, `rating`,
+`open_hours`, `is_open`, and `price_band`. Decimal fields `lat`, `lng`, and
+`rating` serialize as JSON strings. No free-text `search` parameter is defined
+by that endpoint. Connecting Live discovery will require a deliberate API
+integration and must not substitute local demo data for an unavailable result.

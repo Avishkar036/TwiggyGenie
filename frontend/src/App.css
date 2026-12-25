@@ -190,3 +190,35 @@
 }
 @media (max-width: 360px) { .chat-heading h1 { font-size: 20px; } .chat-heading__copy { font-size: 9px; } .demo-badge { gap: 5px; font-size: 7px; } .composer__hint { gap: 3px; font-size: 6px; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; } }
+
+/* Restaurant discovery is a separate, collapsed panel so the chat stays primary. */
+.restaurant-browser { flex: 0 0 auto; margin-top: 12px; overflow: hidden; border: 1px solid #e9e7df; border-radius: 15px; background: #fff; }
+.restaurant-browser__summary { display: flex; min-height: 48px; align-items: center; justify-content: space-between; gap: 12px; padding: 0 17px; color: #354438; font-size: 12px; font-weight: 700; cursor: pointer; list-style: none; }
+.restaurant-browser__summary::-webkit-details-marker { display: none; }
+.restaurant-browser__summary::after { content: '+'; margin-left: auto; color: var(--leaf); font-size: 18px; font-weight: 400; }
+.restaurant-browser[open] .restaurant-browser__summary::after { content: '-'; }
+.restaurant-browser__summary:focus-visible, .restaurant-empty button:focus-visible { outline: 3px solid #6d9c72; outline-offset: 3px; }
+.restaurant-browser__summary-hint { color: #858a7e; font-size: 10px; font-weight: 500; }
+.restaurant-browser__content { padding: 0 17px 18px; }
+.restaurant-demo-label { margin: 0 0 5px; color: #94621e; font-size: 9px; font-weight: 800; letter-spacing: 1px; }
+.restaurant-disclaimer { margin: 0 0 14px; color: #74776e; font-size: 11px; line-height: 1.5; }
+.restaurant-filters { display: grid; grid-template-columns: minmax(180px, 1.5fr) repeat(2, minmax(130px, 1fr)); gap: 10px; margin-bottom: 13px; }
+.restaurant-filter { display: grid; gap: 5px; color: #52594e; font-size: 10px; font-weight: 650; }
+.restaurant-filter input, .restaurant-filter select { width: 100%; min-height: 38px; padding: 0 10px; border: 1px solid #dddcd2; border-radius: 9px; color: #30392f; background: #fff; font: inherit; font-size: 11px; }
+.restaurant-filter input:focus-visible, .restaurant-filter select:focus-visible { outline: 3px solid #6d9c72; outline-offset: 2px; }
+.restaurant-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 10px; }
+.restaurant-card { min-width: 0; padding: 13px; border: 1px solid #e8e8df; border-radius: 12px; background: #fcfcf9; }
+.restaurant-card__topline { display: flex; align-items: center; justify-content: space-between; color: #6b8a62; }
+.restaurant-card__icon { display: grid; width: 29px; height: 29px; place-items: center; border-radius: 10px; background: #eef3e9; font-size: 15px; }
+.restaurant-card__demo { padding: 3px 6px; border-radius: 5px; color: #865c21; background: #fbf0db; font-size: 8px; font-weight: 800; letter-spacing: .6px; }
+.restaurant-card h3 { margin: 10px 0 4px; color: #30392f; font-size: 13px; }
+.restaurant-card p { margin: 4px 0 0; color: #696f64; font-size: 10px; line-height: 1.45; }
+.restaurant-card__cuisine { font-weight: 600; }
+.restaurant-card__rating { color: #8a6326 !important; }
+.restaurant-empty, .restaurant-state { padding: 14px; border: 1px dashed #d9dbd0; border-radius: 10px; color: #60685d; background: #fbfcf8; font-size: 11px; line-height: 1.5; }
+.restaurant-empty h3 { margin: 0 0 4px; color: #374237; font-size: 12px; }
+.restaurant-empty p { margin: 0 0 10px; }
+.restaurant-empty button { min-height: 34px; padding: 0 11px; border: 1px solid #cbd9c8; border-radius: 8px; color: #355f40; background: white; font: inherit; font-weight: 650; cursor: pointer; }
+.restaurant-state { margin: 0; }
+.restaurant-state--error { border-color: #e6c2b7; color: #874d3c; background: #fff9f7; }
+@media (max-width: 650px) { .restaurant-browser { margin-top: 9px; border-radius: 12px; } .restaurant-browser__summary { min-height: 44px; padding: 0 12px; } .restaurant-browser__content { padding: 0 12px 13px; } .restaurant-filters { grid-template-columns: 1fr; gap: 8px; } .restaurant-grid { grid-template-columns: 1fr; } }

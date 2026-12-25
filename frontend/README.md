@@ -72,6 +72,22 @@ secrets. Live mode does not enable order placement, cancellation, tracking, or
 operator reconciliation. The backend chat allowlist currently includes
 restaurant search, menu retrieval, cart operations, and order preview only.
 
+## Restaurant discovery panel
+
+The collapsible Restaurant discovery panel is deliberately local-demo-only.
+It searches and filters a small fictional fixture in memory; the fixture is
+marked as fictional and its sample ratings are not real reviews. It makes no
+backend request. In Live mode the panel shows that live restaurant discovery
+is not connected, and it never displays the demo fixtures as API results.
+
+The frontend types document the verified Commerce contract for later work:
+authenticated `GET /api/restaurants` accepts optional `city`, `cuisine`,
+`veg_available`, `min_rating`, `skip`, and `limit` query parameters and returns
+`RestaurantRead` records with `id`, `name`, `city`, `cuisine`, `description`,
+`lat`, `lng`, `rating`, `open_hours`, `is_open`, and `price_band`. Decimal JSON
+fields `lat`, `lng`, and `rating` are strings. The current local panel has no
+search query endpoint parameter and does not call this Commerce route.
+
 ## Integration test coverage
 
 Run the React integration tests with `npm run test`. They render the actual
