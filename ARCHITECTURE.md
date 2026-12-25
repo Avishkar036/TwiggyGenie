@@ -277,13 +277,23 @@ and pending retry data.
 Each new logical Live turn receives one UUID `Idempotency-Key` and sends only
 the exact supported body (`message`, plus `session_id` for a follow-up). The UI
 does not automatically retry. Network and 503 errors allow an explicit same-key
-retry using the original body; 409 and other failures do not re-execute. A
-completed replay is rendered once. Refresh loses all in-memory session and retry
-state, so the browser cannot resume a prior session. New chat clears only the
-visible in-memory conversation and does not delete the server-side session.
-Live mode does not claim that failed or uncertain requests had no effects.
-A 401 blocks further Live sends until the user explicitly creates a new
-temporary evaluation identity.
+retry using the original immutable body; 409 and other failures do not
+automatically re-execute. A completed replay is rendered once. After a failed
+turn, follow-ups remain blocked until an explicit same-key retry succeeds or
+the user chooses **Start new chat**. That local action clears the visible
+conversation and session reference but does not cancel or undo the previous
+backend turn or any Commerce side effects. It is not a recovery or rollback
+operation, and no cancellation endpoint is called. A 409 may still represent a
+processing or unresolved turn; starting a separate conversation does not
+resolve it. A 404 does not silently recreate the unavailable session.
+
+A 401 removes the rejected token from React state and requires a newly created
+temporary development identity. A 422 and other definitive failures show safe
+generic messages, with no raw backend details. Failed requests are not shown as
+successful assistant responses. Refresh loses the in-memory identity, session,
+conversation, and pending retry payload/key; the frontend cannot resume the
+turn or determine an uncertain outcome after refresh. Live mode does not claim
+that failed or uncertain requests had no effects.
 
 The current conversational API remains limited to restaurant search, menu
 retrieval, cart operations, and preview. `place_order`, `cancel_order`, and

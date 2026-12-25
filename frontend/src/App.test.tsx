@@ -138,13 +138,14 @@ describe('chat mode integration', () => {
     expect(document.activeElement).toBe(container.querySelector('textarea'))
   })
 
-  it('resends an explicit same-key retry with the exact payload and renders a replay only once', async () => {
+  it.each(['network', '503'])('resends an explicit %s retry with the exact payload and renders a replay only once', async (failure) => {
     let chatCount = 0
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
       if (String(input).endsWith('/api/eval/token')) {
         return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
       }
       chatCount += 1
+      if (chatCount === 1 && failure === 'network') throw new TypeError('private network detail')
       return chatCount === 1
         ? new Response(JSON.stringify({ detail: 'private failure detail' }), { status: 503 })
         : new Response(JSON.stringify(liveResponse), { status: 200 })
@@ -155,7 +156,9 @@ describe('chat mode integration', () => {
     await submit('Keep this exact request')
     expect(chatCalls()).toHaveLength(1)
     expect(container.textContent).toContain('explicitly retry this same turn')
+    expect(container.textContent).toContain('does not cancel or undo the previous backend turn')
     expect(container.textContent).not.toContain('private failure detail')
+    expect(container.textContent).not.toContain('private network detail')
     await click('Retry same turn')
     const calls = chatCalls()
     expect(calls).toHaveLength(2)
@@ -163,6 +166,79 @@ describe('chat mode integration', () => {
     expect(calls[0][1].body).toBe(calls[1][1].body)
     expect(container.querySelectorAll('.message--user')).toHaveLength(1)
     expect(container.querySelectorAll('.message--assistant')).toHaveLength(1)
+  })
+
+  it('retries a failed follow-up with its exact session ID, key, and body without an automatic retry', async () => {
+    let chatCount = 0
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/eval/token')) {
+        return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
+      }
+      chatCount += 1
+      if (chatCount === 2) return new Response(JSON.stringify({ detail: 'private failure detail' }), { status: 503 })
+      return new Response(JSON.stringify(liveResponse), { status: 200 })
+    })
+    await mount()
+    await chooseMode('Live')
+    await createIdentity()
+    await submit('initial Live turn')
+    await submit('follow-up that needs an explicit retry')
+
+    const callsBeforeRetry = chatCalls()
+    expect(callsBeforeRetry).toHaveLength(2)
+    const originalFollowUpBody = callsBeforeRetry[1][1].body
+    expect(originalFollowUpBody).toBe(JSON.stringify({ message: 'follow-up that needs an explicit retry', session_id: SESSION }))
+    const originalFollowUpKey = new Headers(callsBeforeRetry[1][1].headers).get('Idempotency-Key')
+    expect(originalFollowUpKey).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i)
+    expect(container.querySelectorAll('.message--assistant')).toHaveLength(1)
+    expect(container.textContent).not.toContain('private failure detail')
+
+    await click('Retry same turn')
+    const callsAfterRetry = chatCalls()
+    expect(callsAfterRetry).toHaveLength(3)
+    expect(callsAfterRetry[2][1].body).toBe(originalFollowUpBody)
+    expect(new Headers(callsAfterRetry[2][1].headers).get('Idempotency-Key')).toBe(originalFollowUpKey)
+    expect(container.querySelectorAll('.message--user')).toHaveLength(2)
+    expect(container.querySelectorAll('.message--assistant')).toHaveLength(2)
+  })
+
+  it('keeps a 409 turn blocked until explicit Start new chat and never retries or silently creates a key', async () => {
+    let chatCount = 0
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/eval/token')) {
+        return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
+      }
+      chatCount += 1
+      if (chatCount === 2) return new Response(JSON.stringify({ detail: 'private conflict detail' }), { status: 409 })
+      return new Response(JSON.stringify(liveResponse), { status: 200 })
+    })
+    await mount()
+    await chooseMode('Live')
+    await createIdentity()
+    await submit('first request')
+    await submit('turn with an unresolved outcome')
+    const callsBeforeRecovery = chatCalls()
+    expect(callsBeforeRecovery).toHaveLength(2)
+    const unresolvedKey = new Headers(callsBeforeRecovery[1][1].headers).get('Idempotency-Key')
+    expect(button('Retry same turn')).toBeUndefined()
+    expect(container.textContent).toContain('may be in progress or unresolved')
+    expect(container.textContent).toContain('does not cancel or undo the previous backend turn')
+    expect(container.textContent).not.toContain('private conflict detail')
+    expect(container.querySelector('textarea')?.disabled).toBe(true)
+    expect(container.querySelectorAll('.message--assistant')).toHaveLength(1)
+    await submit('follow-up must remain blocked')
+    expect(chatCalls()).toHaveLength(2)
+
+    await click('Start new chat')
+    expect(container.querySelectorAll('.message--user')).toHaveLength(0)
+    expect(container.querySelectorAll('.message--assistant')).toHaveLength(0)
+    expect(chatCalls()).toHaveLength(2)
+    await submit('deliberate new conversation')
+    const recoveredCalls = chatCalls()
+    expect(recoveredCalls).toHaveLength(3)
+    expect(recoveredCalls[2][1].body).toBe(JSON.stringify({ message: 'deliberate new conversation' }))
+    const newKey = new Headers(recoveredCalls[2][1].headers).get('Idempotency-Key')
+    expect(newKey).not.toBe(unresolvedKey)
   })
 
   it('blocks mode, New chat, and identity changes while pending and keeps delayed results with their Live identity', async () => {
@@ -260,6 +336,46 @@ describe('chat mode integration', () => {
     expect(calls[1][1].body).toBe(JSON.stringify({ message: 'new identity turn' }))
   })
 
+  it('clears a rejected identity and never reuses its session or key after explicit replacement', async () => {
+    let tokenNumber = 0
+    let chatCount = 0
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/eval/token')) {
+        tokenNumber += 1
+        return new Response(JSON.stringify({ access_token: `identity-token-${tokenNumber}`, token_type: 'bearer', expires_in: 1800 }), { status: 200 })
+      }
+      chatCount += 1
+      if (chatCount === 2) return new Response(JSON.stringify({ detail: 'private unauthorized detail' }), { status: 401 })
+      return new Response(JSON.stringify(liveResponse), { status: 200 })
+    })
+    await mount()
+    await chooseMode('Live')
+    await createIdentity()
+    await submit('first identity turn')
+    await submit('turn rejected for expired identity')
+
+    const callsAfterUnauthorized = chatCalls()
+    expect(callsAfterUnauthorized).toHaveLength(2)
+    const rejectedKey = new Headers(callsAfterUnauthorized[1][1].headers).get('Idempotency-Key')
+    expect(new Headers(callsAfterUnauthorized[1][1].headers).get('Authorization')).toBe('Bearer identity-token-1')
+    expect(container.querySelector('textarea')?.disabled).toBe(true)
+    expect(container.textContent).toContain('This identity cannot continue its live session')
+    expect(container.textContent).not.toContain('private unauthorized detail')
+
+    await submit('blocked while identity is rejected')
+    expect(chatCalls()).toHaveLength(2)
+    await click('Create temporary dev identity')
+    await submit('fresh identity conversation')
+
+    const callsAfterReplacement = chatCalls()
+    expect(callsAfterReplacement).toHaveLength(3)
+    expect(new Headers(callsAfterReplacement[2][1].headers).get('Authorization')).toBe('Bearer identity-token-2')
+    expect(callsAfterReplacement[2][1].body).toBe(JSON.stringify({ message: 'fresh identity conversation' }))
+    const replacementKey = new Headers(callsAfterReplacement[2][1].headers).get('Idempotency-Key')
+    expect(replacementKey).not.toBe(rejectedKey)
+    expect(replacementKey).not.toBe(new Headers(callsAfterReplacement[0][1].headers).get('Idempotency-Key'))
+  })
+
   it.each([
     [401, 'Development access expired or was rejected.'],
     [404, 'conversation session is unavailable'],
@@ -284,11 +400,14 @@ describe('chat mode integration', () => {
     expect(container.querySelector('[role="alert"]')).not.toBeNull()
     expect(chatCalls()).toHaveLength(1)
     expect(Boolean(button('Retry same turn'))).toBe(status === 503)
+    expect(Boolean(button('Start new chat'))).toBe(true)
     if (status === 401) {
+      expect(container.textContent).toContain('This identity cannot continue its live session')
       await act(async () => { container.querySelector('.new-chat-button')?.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
       expect(container.querySelector('textarea')?.disabled).toBe(true)
       expect(container.textContent).toContain('Create a new temporary development identity')
-      await click('Create another dev identity')
+      expect(button('Create temporary dev identity')).toBeDefined()
+      await click('Create temporary dev identity')
       expect(container.querySelector('textarea')?.disabled).toBe(false)
     }
   })

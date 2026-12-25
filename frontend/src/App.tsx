@@ -19,7 +19,7 @@ function liveErrorMessage(error: unknown): string {
   if (!(error instanceof ChatApiError)) return 'The live chat request failed. No successful response was received.'
   switch (error.code) {
     case 'unauthorized':
-      return 'Development access expired or was rejected. Create a new temporary identity from Dev access.'
+      return 'Development access expired or was rejected. This identity cannot continue its live session. Create a new temporary identity from Dev access.'
     case 'not_found':
       return 'This conversation session is unavailable and was not recreated. Start a new chat only if you want a separate session.'
     case 'conflict':
@@ -58,6 +58,7 @@ function App() {
   const listEndRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const sendingRef = useRef(false)
+  const liveBlockedRef = useRef(false)
   const wasLoadingRef = useRef(false)
   const completedTurnKeys = useRef(new Set<string>())
   const chatApi = useMemo(() => createChatApiClient({ baseUrl: API_BASE_URL }), [])
@@ -76,6 +77,7 @@ function App() {
   }, [isLoading])
 
   const changeIdentity = useCallback((identity: DevelopmentIdentity | null) => {
+    liveBlockedRef.current = false
     setLiveIdentity(identity)
     setLiveMessages([])
     setLiveSessionId(null)
@@ -105,11 +107,24 @@ function App() {
         completedTurnKeys.current.add(turn.idempotencyKey)
         setLiveMessages((current) => appendAssistantOnce(current, turn.idempotencyKey, result))
       }
+      liveBlockedRef.current = false
       setRetryTurn(null)
     } catch (error) {
-      setRetryTurn(turn)
-      setRetryAllowed(error instanceof ChatApiError && error.canRetrySameTurn)
-      setRequiresNewIdentity(error instanceof ChatApiError && error.code === 'unauthorized')
+      liveBlockedRef.current = true
+      const unauthorized = error instanceof ChatApiError && error.code === 'unauthorized'
+      if (unauthorized) {
+        // A rejected token must not remain available for a later send or identity switch.
+        setLiveIdentity(null)
+        setLiveSessionId(null)
+        setRetryTurn(null)
+        setRetryAllowed(false)
+        setRequiresNewIdentity(true)
+      } else {
+        // Keep the original immutable request and key until an explicit same-key retry
+        // or an explicit local New chat action resolves this blocked conversation.
+        setRetryTurn(turn)
+        setRetryAllowed(error instanceof ChatApiError && error.canRetrySameTurn)
+      }
       setLiveError(liveErrorMessage(error))
     } finally {
       sendingRef.current = false
@@ -120,6 +135,7 @@ function App() {
   const sendMessage = useCallback((rawMessage: string) => {
     const message = rawMessage.trim()
     if (!message || sendingRef.current) return
+    if (mode === 'live' && liveBlockedRef.current) return
 
     if (mode === 'demo') {
       sendingRef.current = true
@@ -160,6 +176,7 @@ function App() {
       setLiveSessionId(null)
       setRetryTurn(null)
       setRetryAllowed(false)
+      liveBlockedRef.current = requiresNewIdentity
       setLiveError(requiresNewIdentity ? 'Create a new temporary development identity before sending again.' : '')
       completedTurnKeys.current.clear()
     }
@@ -227,10 +244,20 @@ function App() {
 
             {mode === 'live' && liveError && (
               <div className="live-error" role="alert" aria-live="assertive">
-                <p>{liveError}</p>
-                {retryAllowed && retryTurn && isIdentityValid && (
-                  <button type="button" onClick={retrySameTurn} disabled={isLoading}>Retry same turn</button>
-                )}
+                <div className="live-error__copy">
+                  <p>{liveError}</p>
+                  {(retryTurn || requiresNewIdentity) && (
+                    <p className="live-error__warning">Starting a new chat clears only this browser's conversation. It does not cancel or undo the previous backend turn or any Commerce side effects.</p>
+                  )}
+                </div>
+                <div className="live-error__actions">
+                  {retryAllowed && retryTurn && isIdentityValid && (
+                    <button type="button" onClick={retrySameTurn} disabled={isLoading}>Retry same turn</button>
+                  )}
+                  {(retryTurn || requiresNewIdentity) && (
+                    <button type="button" onClick={startNewChat} disabled={isLoading}>Start new chat</button>
+                  )}
+                </div>
               </div>
             )}
 
