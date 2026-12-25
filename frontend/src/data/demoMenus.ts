@@ -1,0 +1,62 @@
+import type { DemoDishFixture } from '../types/restaurant'
+
+/** Fictional prices and dishes for the local Demo UI only. */
+export const DEMO_DISHES: readonly DemoDishFixture[] = [
+  {
+    id: 'demo-dish-01',
+    demoRestaurantId: 'demo-restaurant-01',
+    name: 'Moonlit Coconut Curry',
+    description: 'A fictional coconut curry with roasted garden vegetables.',
+    category: 'Mains',
+    veg_type: 'veg',
+    price: '280.00',
+    dietaryTags: ['Fictional recipe', 'Jain-style option'],
+  },
+  {
+    id: 'demo-dish-02',
+    demoRestaurantId: 'demo-restaurant-01',
+    name: 'Tidepool Pepper Rice',
+    description: 'A fictional pepper rice bowl with a savory plant-based topping.',
+    category: 'Mains',
+    veg_type: 'veg',
+    price: '240.00',
+  },
+  {
+    id: 'demo-dish-03',
+    demoRestaurantId: 'demo-restaurant-01',
+    name: 'Citrus Cloud Pudding',
+    description: 'A fictional chilled dessert with a bright citrus finish.',
+    category: 'Desserts',
+    veg_type: 'veg',
+    price: '120.00',
+  },
+  {
+    id: 'demo-dish-04',
+    demoRestaurantId: 'demo-restaurant-02',
+    name: 'Lantern Sesame Noodles',
+    description: 'A fictional noodle bowl with sesame and crisp vegetables.',
+    category: 'Noodles',
+    veg_type: 'veg',
+    price: '260.00',
+    dietaryTags: ['Fictional recipe'],
+  },
+  {
+    id: 'demo-dish-05',
+    demoRestaurantId: 'demo-restaurant-02',
+    name: 'Red Kite Chili Noodles',
+    description: 'A fictional wheat noodle bowl with a spicy plant-based sauce.',
+    category: 'Noodles',
+    veg_type: 'nonveg',
+    price: '310.00',
+  },
+  {
+    id: 'demo-dish-06',
+    demoRestaurantId: 'demo-restaurant-03',
+    name: 'Saffron Garden Thali',
+    description: 'A fictional sampler of lentils, vegetables, and flatbread.',
+    category: 'Thalis',
+    veg_type: 'veg',
+    price: '295.00',
+    dietaryTags: ['Fictional recipe', 'No onion or garlic in this demo recipe'],
+  },
+]

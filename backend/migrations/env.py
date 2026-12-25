@@ -1,5 +1,6 @@
 """Alembic environment for the Twiggy Genie database."""
 
+import logging
 from logging.config import fileConfig
 
 from alembic import context
@@ -11,8 +12,11 @@ from backend.app.models import Base
 config = context.config
 database_url = get_database_url()
 config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
-if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+if config.config_file_name is not None and not logging.getLogger().handlers:
+    # Do not replace a host application's handlers (for example pytest's
+    # capture handler) when Alembic is invoked in-process. In CLI use, retain
+    # existing named loggers while installing the configured root handlers.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 

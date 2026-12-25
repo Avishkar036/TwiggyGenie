@@ -1,7 +1,10 @@
 """Application settings loaded from environment variables and an optional .env file."""
 
+import ipaddress
+import re
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from pydantic import SecretStr, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -62,6 +65,65 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+
+def _validated_cors_origins(value: object) -> tuple[str, ...]:
+    if not isinstance(value, (tuple, list)):
+        raise ValueError("CORS_ALLOWED_ORIGINS must be a list of explicit origins")
+    origins: list[str] = []
+    for candidate in value:
+        if not isinstance(candidate, str) or not candidate or candidate != candidate.strip() or candidate == "*":
+            raise ValueError("CORS_ALLOWED_ORIGINS contains an invalid origin")
+        try:
+            parsed = urlsplit(candidate)
+            hostname = parsed.hostname
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError("CORS_ALLOWED_ORIGINS contains an invalid origin") from exc
+        if (parsed.scheme.lower() not in {"http", "https"} or not hostname or
+                parsed.username is not None or parsed.password is not None or
+                parsed.path not in {"", "/"} or parsed.query or parsed.fragment or
+                parsed.netloc.endswith(":") or "?" in candidate or "#" in candidate):
+            raise ValueError("CORS_ALLOWED_ORIGINS must contain origins without credentials, paths, query, or fragment")
+        if port is not None and not 1 <= port <= 65535:
+            raise ValueError("CORS_ALLOWED_ORIGINS contains an invalid port")
+        try:
+            ipaddress.ip_address(hostname)
+        except ValueError:
+            labels = hostname.split(".")
+            if not labels or any(not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label) for label in labels):
+                raise ValueError("CORS_ALLOWED_ORIGINS contains an invalid hostname")
+        normalized_host = f"[{hostname.lower()}]" if ":" in hostname else hostname.lower()
+        scheme = parsed.scheme.lower()
+        normalized = f"{scheme}://{normalized_host}"
+        if port is not None and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+            normalized += f":{port}"
+        origins.append(normalized)
+    if len(origins) != len(set(origins)):
+        raise ValueError("CORS_ALLOWED_ORIGINS entries must be unique")
+    return tuple(origins)
+
+
+class CorsSettings(BaseSettings):
+    """Explicit browser origins; an empty list disables cross-origin access."""
+
+    cors_allowed_origins: tuple[str, ...] = ()
+
+    @field_validator("cors_allowed_origins", mode="before")
+    @classmethod
+    def validate_cors_allowed_origins(cls, value: object) -> tuple[str, ...]:
+        return _validated_cors_origins(value)
+
+    model_config = SettingsConfigDict(
+        env_file=Path(__file__).resolve().parents[1] / ".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+
+@lru_cache
+def get_cors_settings() -> CorsSettings:
+    return CorsSettings()
 
 
 class DatabaseSettings(BaseSettings):

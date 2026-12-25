@@ -251,3 +251,117 @@ time-of-check/time-of-use race. Existing direct Commerce API behavior is intenti
 unchanged, so compatibility and policy for calls without an execution fence must be
 decided before enforcement is enabled. Any external non-database side effect would
 need its own idempotency/fencing protocol because it cannot share this transaction.
+
+## Phase 6A frontend foundation
+
+The React + TypeScript frontend lives in `frontend/` and is scaffolded with Vite.
+From that directory, run `npm install` and `npm run dev` to start the local UI
+(Vite prints the local URL, normally `http://localhost:5173`). Use `npm run build`
+for a production build, `npm run lint` for static checks, and `npm run test` for
+the offline frontend tests. Copy `frontend/.env.example` to `frontend/.env.local`
+to set the non-secret `VITE_API_BASE_URL` (normally `http://localhost:8000`). Set
+`CORS_ALLOWED_ORIGINS=["http://localhost:5173"]` in ignored `backend/.env` or the
+backend process environment. CORS permits only explicitly configured origins and
+does not replace JWT authorization.
+
+The frontend defaults to deterministic Demo mode. The explicit Demo/Live
+selector keeps the two in-memory histories separate. Live mode uses the typed
+`POST /api/agent/chat` client only after the user explicitly creates a temporary
+evaluation identity through Dev access. The evaluation endpoint creates a new
+backend user record and returns an expiring JWT; it is not production login and
+does not automatically delete that user record. The JWT and current Live
+session ID remain in React memory, never browser storage, cookies, URLs, logs,
+or message content. Replacing the identity clears the Live history, session ID,
+and pending retry data.
+
+Each new logical Live turn receives one UUID `Idempotency-Key` and sends only
+the exact supported body (`message`, plus `session_id` for a follow-up). The UI
+does not automatically retry. Network and 503 errors allow an explicit same-key
+retry using the original immutable body; 409 and other failures do not
+automatically re-execute. A completed replay is rendered once. After a failed
+turn, follow-ups remain blocked until an explicit same-key retry succeeds or
+the user chooses **Start new chat**. That local action clears the visible
+conversation and session reference but does not cancel or undo the previous
+backend turn or any Commerce side effects. It is not a recovery or rollback
+operation, and no cancellation endpoint is called. A 409 may still represent a
+processing or unresolved turn; starting a separate conversation does not
+resolve it. A 404 does not silently recreate the unavailable session.
+
+A 401 removes the rejected token from React state and requires a newly created
+temporary development identity. A 422 and other definitive failures show safe
+generic messages, with no raw backend details. Failed requests are not shown as
+successful assistant responses. Refresh loses the in-memory identity, session,
+conversation, and pending retry payload/key; the frontend cannot resume the
+turn or determine an uncertain outcome after refresh. Live mode does not claim
+that failed or uncertain requests had no effects.
+
+The current conversational API remains limited to restaurant search, menu
+retrieval, cart operations, and preview. `place_order`, `cancel_order`, and
+`track_order` are excluded from the chat executable allowlist; operator
+reconciliation is not exposed. Live mode does not enable those capabilities.
+
+The chat graph's current executable tool allowlist is explicitly limited to
+`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, and `preview_order`.
+`place_order`, `cancel_order`, and `track_order` remain excluded from the current
+chat executable allowlist, including when the frontend is in Live mode.
+
+### Phase 6C.1 restaurant discovery UI
+
+The React app includes a collapsible restaurant discovery panel. In Demo mode
+it filters a separate, explicitly fictional fixture entirely in the browser;
+the labels disclaim the fixture and sample ratings as non-factual. In Live mode
+the panel shows an unavailable state and never reuses fictional fixture rows.
+Neither mode in this panel calls the backend, and the existing chat/API flow is
+unchanged. Loading and error components are present for a later integration but
+are not connected to a request path.
+
+The frontend's API types mirror the current authenticated Commerce
+`GET /api/restaurants` contract: optional query fields are `city`, `cuisine`,
+`veg_available`, `min_rating`, `skip`, and `limit`; each `RestaurantRead` has
+`id`, `name`, `city`, `cuisine`, `description`, `lat`, `lng`, `rating`,
+`open_hours`, `is_open`, and `price_band`. Decimal fields `lat`, `lng`, and
+`rating` serialize as JSON strings. No free-text `search` parameter is defined
+by that endpoint. Connecting Live discovery will require a deliberate API
+integration and must not substitute local demo data for an unavailable result.
+
+Selecting a Demo restaurant opens an independently maintained fictional menu
+fixture keyed only by local demo restaurant IDs. Demo dish descriptions and
+categories are fixture-only fields, not claims about the Commerce API. Demo
+prices are clearly labeled fictional; Demo menus have no cart or order actions.
+Live mode continues to show the unavailable state, never maps demo IDs to
+Commerce IDs, and does not call the menu endpoint.
+
+The authenticated Commerce menu route is
+`GET /api/restaurants/{restaurant_id}/menu`. It returns
+`RestaurantMenuRead = { restaurant: RestaurantRead, dishes: DishRead[] }`.
+`DishRead` contains `id`, `restaurant_id`, `name`, `veg_type`, `jain_friendly`,
+`spice_level`, `allergens`, `price`, `prep_minutes`, and `rating`. Price and
+rating are Decimal JSON strings. Menu query filters are `veg_type`,
+`jain_friendly`, `max_price`, `max_spice_level`, `skip`, and `limit`. The
+backend does not currently provide dish description or category fields; only
+the clearly fictional Demo fixture supplies them. No Live menu integration is
+implemented in this step.
+
+### Phase 6C.3 Demo cart
+
+The fictional cart is React state only. It enforces one demo restaurant per
+cart, requires explicit confirmation to replace a different restaurant's
+contents, and requires confirmation to clear all lines. Quantities and removal
+operate only on fixture IDs. Subtotals are computed from decimal fixture
+strings into integer paise (`bigint`) before formatting as INR. Switching to
+Live mode remounts the discovery component and clears the Demo cart; returning
+to Demo begins empty. Browser refresh also clears it. No cart data or demo ID is
+sent to chat, Commerce, or another service. There are no checkout, payment,
+order placement, cancellation, or tracking actions.
+
+The existing authenticated Commerce cart contracts are not changed. `GET
+/api/cart` returns `CartResponse` and may create an empty active cart.
+`POST /api/cart/items` takes a catalog `dish_id` (`D` followed by four digits)
+and a strict positive integer `quantity`; the backend snapshots the real
+catalog price. PATCH quantity and DELETE item endpoints operate on actual cart
+item IDs. `CartResponse` extends cart state with subtotal and validation
+warnings; cart/item/owner IDs, version, status and timestamps are present in
+that response. Unit prices and subtotal are Decimal JSON strings. A future
+Live cart can map only real catalog dish IDs and quantities; client-side Demo
+prices cannot establish Commerce prices, and the backend remains authoritative
+for dietary validation, one-restaurant enforcement, and price snapshots.
