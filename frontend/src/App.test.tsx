@@ -428,5 +428,7 @@ describe('chat mode integration', () => {
     expect(sessionStorage.length).toBe(0)
     expect(document.cookie).toBe('')
     expect(container.textContent).not.toContain(secret)
+    expect(window.location.href).not.toContain(secret)
+    expect(window.location.href).not.toContain(SESSION)
   })
 })

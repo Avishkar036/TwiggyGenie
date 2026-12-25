@@ -71,3 +71,15 @@ of an uncertain turn after refresh, so do not assume it had no backend effects.
 secrets. Live mode does not enable order placement, cancellation, tracking, or
 operator reconciliation. The backend chat allowlist currently includes
 restaurant search, menu retrieval, cart operations, and order preview only.
+
+## Integration test coverage
+
+Run the React integration tests with `npm run test`. They render the actual
+React components in jsdom and use a mocked HTTP transport; this is not a full
+browser or Playwright test. From the repository root, run
+`python -m pytest -q tests/test_chat_frontend_integration.py tests/test_cors.py`
+in an environment containing the backend and agent test dependencies. The
+FastAPI tests exercise real ASGI request handling, evaluation-token issuance,
+JWT validation, and persistence against a pytest temporary SQLite database.
+The graph is mocked and emits explicitly marked test data, so no Groq, MCP, or
+Commerce service is contacted. The tests do not use or modify `twiggy_genie.db`.
