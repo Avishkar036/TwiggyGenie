@@ -136,6 +136,12 @@ def activate_conversation_execution_fence(
             scope_kind = "TURN"
             scope_id = turn_id
         else:
+            # Release and reconciliation take this same session-row write lock
+            # before checking/deleting the claim. Holding it across activation
+            # makes the claim predicate below authoritative at commit time.
+            _serialize_session_fence_operations(
+                db, user_id=user_id, session_id=session_id
+            )
             matching_claim = exists(select(1).where(
                 ConversationSessionTurnClaim.session_id == session_id,
                 ConversationSessionTurnClaim.user_id == user_id,
@@ -728,6 +734,20 @@ def reconcile_conversation_turn(
     _require_clean_claim_session(db)
     reconciled_at = datetime.now(timezone.utc)
     try:
+        # Fence activation serializes on the session row before it can insert an
+        # ACTIVE fence. Take the same row-write serialization point before
+        # changing status or releasing the claim. If activation wins, this
+        # transaction observes and revokes its fence; if reconciliation wins,
+        # activation's conditional claim/status checks fail after this commits.
+        session_id = db.scalar(select(ConversationTurn.session_id).where(
+            ConversationTurn.id == turn_id,
+            ConversationTurn.user_id == user_id,
+        ))
+        if session_id is not None and _execution_fence_table_exists(db):
+            _serialize_session_fence_operations(
+                db, user_id=user_id, session_id=session_id
+            )
+
         # The conditional UPDATE is the atomic compare-and-set. A same-transaction
         # read after a successful write obtains the preserved session ID without
         # relying on dialect-specific UPDATE RETURNING support. expected_status
@@ -966,6 +986,13 @@ def release_conversation_session_turn_claim(
     """
     _require_clean_claim_session(db)
     try:
+        # Activation increments this same session row before creating a fence.
+        # The row write serializes the subsequent fence check and claim delete
+        # against activation, including under PostgreSQL READ COMMITTED.
+        if _execution_fence_table_exists(db):
+            _serialize_session_fence_operations(
+                db, user_id=user_id, session_id=session_id
+            )
         _reject_release_with_active_execution_fence(
             db, user_id=user_id, session_id=session_id, turn_id=turn_id
         )
@@ -996,6 +1023,10 @@ def release_conversation_session_turn_claim_in_transaction(
     if not db.in_transaction():
         raise ConversationTurnTransactionOwnershipError(
             "Claim finalization requires an active database transaction."
+        )
+    if _execution_fence_table_exists(db):
+        _serialize_session_fence_operations(
+            db, user_id=user_id, session_id=session_id
         )
     _reject_release_with_active_execution_fence(
         db, user_id=user_id, session_id=session_id, turn_id=turn_id
@@ -1031,6 +1062,44 @@ def _reject_release_with_active_execution_fence(
     if active_fence is not None:
         raise ConversationExecutionFenceConflict(
             "The active execution fence must be finished or revoked before claim release."
+        )
+
+
+def _execution_fence_table_exists(db: Session) -> bool:
+    """Keep pre-revision-08 claim release compatible during rolling upgrades."""
+    return inspect(db.get_bind()).has_table("conversation_execution_fences")
+
+
+def _serialize_session_fence_operations(
+    db: Session, *, user_id: UUID, session_id: UUID
+) -> None:
+    """Acquire the cross-dialect serialization point for fence/claim changes.
+
+    Fence activation already writes ``conversation_sessions.execution_generation``
+    before inserting its fence. Release and reconciliation perform this
+    conditional self-update first. PostgreSQL obtains a row write lock; SQLite
+    obtains its database writer lock. The lock is held only for these short
+    database operations, never across model or MCP calls. SQLite locking tests
+    exercise SQLite behavior only; PostgreSQL READ COMMITTED must still be
+    verified in integration testing. Stronger PostgreSQL isolation may abort a
+    loser with a serialization failure, which is safe and must not be retried
+    automatically.
+    """
+    if not _execution_fence_table_exists(db):
+        # Backward-compatible revision-07 deployments have no fence activation
+        # operation and therefore need no serialization with fence release.
+        return
+    result = db.execute(
+        update(ConversationSession)
+        .where(
+            ConversationSession.id == session_id,
+            ConversationSession.user_id == user_id,
+        )
+        .values(execution_generation=ConversationSession.execution_generation)
+    )
+    if result.rowcount != 1:
+        raise ConversationSessionTurnClaimConflict(
+            "The conversation session claim no longer matches this turn."
         )
 
 

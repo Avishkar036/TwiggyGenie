@@ -211,21 +211,35 @@ transaction as session state, completed response/status, and matching claim rele
 The schema does not yet prove that every ACTIVE fence retains a claim after
 activation, nor does it provide remote enforcement. No fence is a signed grant and
 no MCP header is introduced in this revision.
-The supported claim-release services refuse to release a claim while its fence is
-ACTIVE; reconciliation first revokes the matching fence in its own atomic operation.
-As with other ORM/service invariants, direct SQL writers are outside this service
-boundary.
+Fence activation, claim release, and reconciliation now serialize on the same
+`conversation_sessions` row. Activation writes the row while allocating its
+generation; release and reconciliation first issue a conditional self-update of
+that row, then check/revoke the exact fence and conditionally remove the exact
+claim. Under PostgreSQL READ COMMITTED, the row write lock makes the later fence
+check observe the operation that committed first. Under SQLite, the write
+statement takes the database writer lock, so only one side can proceed at a time.
+If activation wins, release sees the ACTIVE fence and fails; if release wins,
+activation's conditional claim check fails. Reconciliation keeps fence revocation,
+turn status, exact claim release, and audit insertion in one transaction.
+Serialization failures or SQLite busy/locked failures must fail closed and are not
+automatically retried. Direct SQL writers that do not use this protocol remain
+outside the service boundary.
+
+The deterministic file-backed SQLite regression tests cover both activation-first
+and release-first overlap with separate sessions. They do not establish PostgreSQL
+behavior: a PostgreSQL integration test under READ COMMITTED is still required,
+including verification of row-lock ordering and serialization/deadlock failure
+handling before relying on this protocol in production.
 An ambiguous activation-commit failure must be treated as unresolved: a caller
 must not retry activation or graph execution and must inspect the exact turn/fence
 using a fresh database session.
 
-**WORK IN PROGRESS — not production-ready.** A high-severity concurrency race
-remains between fence activation and the supported claim-release services. Release
-checks for an ACTIVE fence and deletes the claim in separate statements; a release
-can observe no fence before a concurrent activation commits, then delete the claim
-afterward. Do not rely on the current guard as an atomic fence/claim guarantee or
-enable external fence enforcement until this race is fixed and covered by a
-deterministic concurrency test.
+**WORK IN PROGRESS — not production-ready.** The service-level activation/release
+race is addressed by the shared session-row write serialization protocol above,
+but PostgreSQL behavior has not yet been integration-tested. External fence
+enforcement is still absent, and the chat route does not yet pass execution
+identities to MCP or Commerce. Do not treat this foundation as preventing a live
+worker from performing side effects after reconciliation.
 
 Later enforcement must cover every authenticated path that can trigger a local
 Commerce write: MCP calls and direct Commerce API calls to cart mutation

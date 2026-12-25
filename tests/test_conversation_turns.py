@@ -3,7 +3,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event, local
 from uuid import UUID, uuid4
 
 import pytest
@@ -11,7 +11,7 @@ from alembic import command
 from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from sqlalchemy import delete, inspect, select, text, update
+from sqlalchemy import delete, event, inspect, select, text, update
 from sqlalchemy.exc import IntegrityError
 
 from backend.app.database import create_database_engine, create_session_factory
@@ -55,6 +55,7 @@ from backend.app.services.conversation_turns import (
     validate_turn_session_owner,
     validate_conversation_execution_fence,
 )
+import backend.app.services.conversation_turns as conversation_turns_service
 
 
 @pytest.fixture
@@ -807,8 +808,8 @@ def test_configured_sqlite_engine_enables_foreign_keys(turn_db):
         assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
 
 
-def test_concurrent_reconciliation_has_one_winner_and_audit_entry(turn_db):
-    engine, factory = turn_db
+def test_concurrent_reconciliation_has_one_winner_and_audit_entry(turn_db, monkeypatch):
+    _engine, factory = turn_db
     owner_id = _user(factory)
     session_id = _session(factory, owner_id)
     with factory.begin() as db:
@@ -821,13 +822,19 @@ def test_concurrent_reconciliation_has_one_winner_and_audit_entry(turn_db):
         db.flush()
         turn_id = turn.id
     barrier = Barrier(2)
+    original_serialize = conversation_turns_service._serialize_session_fence_operations
 
-    def before_update(_connection, _cursor, statement, _parameters, _context, _many):
-        if statement.lstrip().upper().startswith("UPDATE CONVERSATION_TURNS SET STATUS"):
-            barrier.wait(timeout=10)
+    def synchronize_reconciliation_serialization(db, *, user_id, session_id):
+        # Both independent transactions reach the common session-row lock point
+        # before either attempts the write; the database then chooses one winner.
+        barrier.wait(timeout=10)
+        return original_serialize(db, user_id=user_id, session_id=session_id)
 
-    from sqlalchemy import event
-    event.listen(engine, "before_cursor_execute", before_update)
+    monkeypatch.setattr(
+        conversation_turns_service,
+        "_serialize_session_fence_operations",
+        synchronize_reconciliation_serialization,
+    )
 
     def attempt():
         with factory() as db:
@@ -837,11 +844,8 @@ def test_concurrent_reconciliation_has_one_winner_and_audit_entry(turn_db):
             except ConversationTurnReconciliationConflict:
                 return "conflict"
 
-    try:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            outcomes = list(pool.map(lambda _: attempt(), range(2)))
-    finally:
-        event.remove(engine, "before_cursor_execute", before_update)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(lambda _: attempt(), range(2)))
     assert outcomes.count("winner") == 1
     assert outcomes.count("conflict") == 1
     with factory() as db:
@@ -962,6 +966,11 @@ def test_session_turn_claim_release_is_exact_and_conditional(turn_db):
             db, user_id=user_id, session_id=session_id, turn_id=turn_a,
             expected_session_version=1,
         )
+        with pytest.raises(ConversationSessionTurnClaimConflict):
+            release_conversation_session_turn_claim(
+                db, user_id=uuid4(), session_id=session_id, turn_id=turn_a
+            )
+        assert not db.in_transaction()
         with pytest.raises(ConversationSessionTurnClaimConflict):
             release_conversation_session_turn_claim(
                 db, user_id=user_id, session_id=session_id, turn_id=turn_b
@@ -1990,6 +1999,138 @@ def test_execution_fence_concurrent_duplicate_activation_has_one_winner(turn_db)
         assert db.scalar(select(ConversationExecutionFence.turn_id).where(
             ConversationExecutionFence.turn_id == turn_id
         )) == turn_id
+
+
+@pytest.mark.parametrize("first_operation", ["activation", "release"])
+def test_fence_activation_and_claim_release_serialize_without_active_fence_orphan(
+    turn_db, monkeypatch, first_operation
+):
+    """Force both lock orderings with separate file-backed SQLite sessions.
+
+    Events pause an operation only after it has acquired the shared session-row
+    write lock. The other operation then reaches the same lock before the first
+    is allowed to commit. No sleeps or scheduling assumptions are involved.
+    """
+    engine, factory = turn_db
+    owner_id = _user(factory)
+    session_id = _session(factory, owner_id)
+    with factory.begin() as db:
+        turn = _turn(
+            user_id=owner_id,
+            key=str(uuid4()),
+            fingerprint=fingerprint_chat_request("activation release race", session_id),
+            session_id=session_id,
+        )
+        db.add(turn)
+        db.flush()
+        turn_id = turn.id
+    with factory() as db:
+        assert claim_conversation_session_turn(
+            db, user_id=owner_id, session_id=session_id,
+            turn_id=turn_id, expected_session_version=1,
+        )
+
+    original_serialize = conversation_turns_service._serialize_session_fence_operations
+    operation_context = local()
+    first_has_lock = Event()
+    other_is_waiting = Event()
+    allow_first_to_finish = Event()
+
+    def controlled_serialize(db, *, user_id, session_id):
+        name = operation_context.operation
+        if name == first_operation:
+            original_serialize(db, user_id=user_id, session_id=session_id)
+            first_has_lock.set()
+            assert allow_first_to_finish.wait(timeout=10)
+            return
+        return original_serialize(db, user_id=user_id, session_id=session_id)
+
+    def before_session_write(_connection, _cursor, statement, _parameters, _context, _many):
+        normalized = statement.upper().replace(" ", "")
+        if (
+            operation_context.operation != first_operation
+            and normalized.startswith("UPDATECONVERSATION_SESSIONSSETEXECUTION_GENERATION")
+        ):
+            # This callback runs immediately before the second connection issues
+            # its database write, while the first worker still holds the row/
+            # database writer lock.
+            other_is_waiting.set()
+
+    monkeypatch.setattr(
+        conversation_turns_service,
+        "_serialize_session_fence_operations",
+        controlled_serialize,
+    )
+    event.listen(engine, "before_cursor_execute", before_session_write)
+
+    def activate():
+        operation_context.operation = "activation"
+        with factory() as db:
+            try:
+                activate_conversation_execution_fence(db, user_id=owner_id, turn_id=turn_id)
+                assert not db.in_transaction()
+                return "activated"
+            except ConversationExecutionFenceConflict:
+                assert not db.in_transaction()
+                return "conflict"
+
+    def release():
+        operation_context.operation = "release"
+        with factory() as db:
+            try:
+                release_conversation_session_turn_claim(
+                    db, user_id=owner_id, session_id=session_id, turn_id=turn_id
+                )
+                assert not db.in_transaction()
+                return "released"
+            except ConversationExecutionFenceConflict:
+                assert not db.in_transaction()
+                return "conflict"
+            except ConversationSessionTurnClaimConflict:
+                assert not db.in_transaction()
+                return "conflict"
+
+    try:
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="race") as pool:
+            if first_operation == "activation":
+                first_future = pool.submit(activate)
+                assert first_has_lock.wait(timeout=10)
+                second_future = pool.submit(release)
+                assert other_is_waiting.wait(timeout=10)
+                allow_first_to_finish.set()
+            else:
+                first_future = pool.submit(release)
+                assert first_has_lock.wait(timeout=10)
+                second_future = pool.submit(activate)
+                assert other_is_waiting.wait(timeout=10)
+                allow_first_to_finish.set()
+            results = (first_future.result(timeout=10), second_future.result(timeout=10))
+    finally:
+        event.remove(engine, "before_cursor_execute", before_session_write)
+
+    with factory() as db:
+        claim = db.get(ConversationSessionTurnClaim, session_id)
+        fence = db.scalar(select(ConversationExecutionFence).where(
+            ConversationExecutionFence.turn_id == turn_id
+        ))
+        saved_turn = db.get(ConversationTurn, turn_id)
+        session = db.get(ConversationSession, session_id)
+        if first_operation == "activation":
+            assert results == ("activated", "conflict")
+            assert claim is not None and claim.active_turn_id == turn_id
+            assert fence is not None and fence.state == "ACTIVE"
+            assert saved_turn.execution_started_at is not None
+            assert session.execution_generation == 1
+        else:
+            assert results == ("released", "conflict")
+            assert claim is None
+            assert fence is None
+            assert saved_turn.execution_started_at is None
+            assert saved_turn.status == "IN_PROGRESS"
+            assert session.execution_generation == 0
+        if fence is not None and fence.state == "ACTIVE":
+            assert claim is not None
+            assert claim.active_turn_id == fence.turn_id
 
 
 def test_execution_fence_revision_08_migration_upgrade_downgrade_reupgrade(tmp_path, monkeypatch):
