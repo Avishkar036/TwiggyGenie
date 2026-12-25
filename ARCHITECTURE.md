@@ -251,3 +251,20 @@ time-of-check/time-of-use race. Existing direct Commerce API behavior is intenti
 unchanged, so compatibility and policy for calls without an execution fence must be
 decided before enforcement is enabled. Any external non-database side effect would
 need its own idempotency/fencing protocol because it cannot share this transaction.
+
+## Phase 6A frontend foundation
+
+The React + TypeScript frontend lives in `frontend/` and is scaffolded with Vite.
+From that directory, run `npm install` and `npm run dev` to start the local UI
+(Vite prints the local URL, normally `http://localhost:5173`). Use `npm run build`
+for a production build, `npm run lint` for static checks, and `npm run test` for
+the offline demo-reply tests. `frontend/.env.example` documents the non-secret
+`VITE_API_BASE_URL` placeholder for the later API integration. The current UI is
+only a deterministic demo: it does not call the backend, search live restaurants,
+or place an order. It stores chat messages only in in-memory component state and
+does not persist JWTs or bearer tokens in browser storage.
+
+The chat graph's current executable tool allowlist is explicitly limited to
+`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, and `preview_order`.
+`place_order`, `cancel_order`, and `track_order` are excluded from the current
+chat executable allowlist. The frontend demo does not invoke any of these tools.
