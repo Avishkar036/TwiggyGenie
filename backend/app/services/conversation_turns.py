@@ -1,16 +1,20 @@
-"""Validation, reservation, claim, and execution-boundary turn services.
+"""Validation, reservation, claim, and durable execution-fence services.
 
 The fingerprint input is the canonical UTF-8 JSON object
 ``{"message": <exact validated message>, "session_id": <canonical UUID|null>}``,
 serialized with sorted keys, no extra whitespace, and non-ASCII text preserved.
 
-Transaction ownership is operation-specific. Claim/release operations,
-``mark_conversation_turn_execution_started``, and ``reconcile_conversation_turn``
-require a clean SQLAlchemy Session;
-they own the transaction they start, commit on success, and roll back on failure.
+Transaction ownership is operation-specific. Claim/release operations, fence
+activation, ``mark_conversation_turn_uncertain_and_revoke_fence``, and
+``reconcile_conversation_turn`` require a clean SQLAlchemy Session; they own the
+transaction they start, commit on success, and roll back on failure. Standalone
+fence finish/revoke operations have the same ownership contract. Their
+``*_in_transaction`` variants participate in the caller's active transaction and
+never commit it.
 If a caller already has a transaction, they raise before doing SQL and leave that
 transaction untouched. Reservation/status mutators (``reserve_conversation_turn``,
-``release_unstarted_conversation_turn``, and ``mark_conversation_turn_uncertain``)
+``release_unstarted_conversation_turn``, and the legacy
+``mark_conversation_turn_uncertain``)
 commit internally without rejecting an existing transaction; their commit also commits
 any unrelated pending work on the same Session. Callers should use a dedicated Session
 and not mix that work. Reservation rolls back insert/commit failures, but its
@@ -100,13 +104,18 @@ class ConversationExecutionIdentity:
 
 
 def activate_conversation_execution_fence(
-    db: Session, *, user_id: UUID, turn_id: UUID
+    db: Session,
+    *,
+    user_id: UUID,
+    turn_id: UUID,
+    expected_session_version: int | None,
 ) -> ConversationExecutionIdentity:
     """Atomically commit an execution fence and the legacy start marker.
 
     The operation owns one short transaction and requires a clean Session. For
     an existing session, the session counter increment is conditional on the
-    exact owner/session/turn claim and the eligible turn. For a new-session
+    exact owner/session/turn claim, eligible turn, and version observed by the
+    request before claiming. For a new-session
     reservation, generation 1 is scoped to that unique turn ID. No network work
     is done here. Existing legacy execution markers have no fence and cannot be
     activated by this operation. If commit outcome is ambiguous, a caller must
@@ -132,10 +141,22 @@ def activate_conversation_execution_fence(
             )
 
         if session_id is None:
+            if expected_session_version is not None:
+                raise ConversationExecutionFenceConflict(
+                    "A new-session turn cannot use a session version."
+                )
             generation = 1
             scope_kind = "TURN"
             scope_id = turn_id
         else:
+            if (
+                isinstance(expected_session_version, bool)
+                or not isinstance(expected_session_version, int)
+                or expected_session_version < 1
+            ):
+                raise ConversationExecutionFenceConflict(
+                    "The expected conversation session version is invalid."
+                )
             # Release and reconciliation take this same session-row write lock
             # before checking/deleting the claim. Holding it across activation
             # makes the claim predicate below authoritative at commit time.
@@ -159,6 +180,7 @@ def activate_conversation_execution_fence(
                 .where(
                     ConversationSession.id == session_id,
                     ConversationSession.user_id == user_id,
+                    ConversationSession.version == expected_session_version,
                     matching_claim,
                     matching_turn,
                 )
@@ -645,6 +667,92 @@ def mark_conversation_turn_uncertain(db: Session, *, turn_id: UUID, user_id: UUI
         ConversationTurn.status == "IN_PROGRESS",
     ).values(status="UNCERTAIN"))
     db.commit()
+
+
+def mark_conversation_turn_uncertain_and_revoke_fence(
+    db: Session,
+    *,
+    user_id: UUID,
+    turn_id: UUID,
+    execution_identity: ConversationExecutionIdentity | None = None,
+) -> None:
+    """Atomically mark a started/ambiguous turn UNCERTAIN and revoke its fence.
+
+    The operation owns a short transaction and requires a clean Session. For
+    existing-session turns it takes the session-row serialization point used by
+    fence activation and claim release. It keeps the session claim in place.
+    ``execution_identity`` is supplied after a known activation; when activation
+    commit acknowledgement was ambiguous, the active fence is looked up by the
+    exact owner and turn and then transitioned using its stored full identity.
+    A missing fence is allowed only for that ambiguous-activation case: the
+    idempotency row is still made non-replayable as UNCERTAIN. No graph work is
+    started by this service.
+    """
+    _require_clean_claim_session(db)
+    try:
+        turn = db.scalar(select(ConversationTurn).where(
+            ConversationTurn.id == turn_id,
+            ConversationTurn.user_id == user_id,
+            ConversationTurn.status == "IN_PROGRESS",
+        ))
+        if turn is None:
+            raise ConversationExecutionFenceConflict(
+                "The conversation turn is no longer eligible for uncertainty handling."
+            )
+        session_id = turn.session_id
+        if session_id is not None:
+            _serialize_session_fence_operations(
+                db, user_id=user_id, session_id=session_id
+            )
+
+        changed = db.execute(
+            update(ConversationTurn)
+            .where(
+                ConversationTurn.id == turn_id,
+                ConversationTurn.user_id == user_id,
+                ConversationTurn.status == "IN_PROGRESS",
+            )
+            .values(status="UNCERTAIN", updated_at=datetime.now(timezone.utc))
+        )
+        if changed.rowcount != 1:
+            raise ConversationExecutionFenceConflict(
+                "The conversation turn changed during uncertainty handling."
+            )
+
+        active_fence = db.execute(select(
+            ConversationExecutionFence.execution_id,
+            ConversationExecutionFence.generation,
+            ConversationExecutionFence.session_id,
+        ).where(
+            ConversationExecutionFence.turn_id == turn_id,
+            ConversationExecutionFence.user_id == user_id,
+            ConversationExecutionFence.state == "ACTIVE",
+        )).one_or_none()
+        if execution_identity is not None:
+            if active_fence is None or (
+                active_fence.execution_id != execution_identity.execution_id
+                or active_fence.generation != execution_identity.generation
+                or active_fence.session_id != execution_identity.session_id
+                or execution_identity.user_id != user_id
+                or execution_identity.turn_id != turn_id
+            ):
+                raise ConversationExecutionFenceConflict(
+                    "The execution fence no longer matches the turn."
+                )
+        if active_fence is not None:
+            _transition_execution_fence(
+                db,
+                state="REVOKED",
+                user_id=user_id,
+                turn_id=turn_id,
+                execution_id=active_fence.execution_id,
+                generation=active_fence.generation,
+                session_id=active_fence.session_id,
+            )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
 
 def mark_conversation_turn_execution_started(
@@ -1134,6 +1242,7 @@ __all__ = [
     "load_conversation_turn_for_request",
     "mark_conversation_turn_execution_started",
     "mark_conversation_turn_uncertain",
+    "mark_conversation_turn_uncertain_and_revoke_fence",
     "reconcile_conversation_turn",
     "revoke_conversation_execution_fence",
     "revoke_conversation_execution_fence_in_transaction",

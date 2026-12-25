@@ -1693,13 +1693,13 @@ def test_execution_fence_activation_binds_claim_and_allocates_monotonic_session_
     first_id, second_id = turns
     with factory() as db:
         with pytest.raises(ConversationExecutionFenceConflict):
-            activate_conversation_execution_fence(db, user_id=owner_id, turn_id=first_id)
+            activate_conversation_execution_fence(db, user_id=owner_id, turn_id=first_id, expected_session_version=1)
         assert not db.in_transaction()
         assert claim_conversation_session_turn(
             db, user_id=owner_id, session_id=session_id,
             turn_id=first_id, expected_session_version=1,
         )
-        first = activate_conversation_execution_fence(db, user_id=owner_id, turn_id=first_id)
+        first = activate_conversation_execution_fence(db, user_id=owner_id, turn_id=first_id, expected_session_version=1)
         assert first.session_id == session_id
         assert first.generation == 1
         assert not db.in_transaction()
@@ -1718,7 +1718,7 @@ def test_execution_fence_activation_binds_claim_and_allocates_monotonic_session_
         assert not db.in_transaction()
 
         with pytest.raises(ConversationExecutionFenceConflict):
-            activate_conversation_execution_fence(db, user_id=owner_id, turn_id=first_id)
+            activate_conversation_execution_fence(db, user_id=owner_id, turn_id=first_id, expected_session_version=1)
         assert not db.in_transaction()
         assert not validate_conversation_execution_fence(
             db, user_id=uuid4(), turn_id=first_id, execution_id=first.execution_id,
@@ -1754,7 +1754,7 @@ def test_execution_fence_activation_binds_claim_and_allocates_monotonic_session_
             )
         assert not db.in_transaction()
         with pytest.raises(ConversationExecutionFenceConflict):
-            activate_conversation_execution_fence(db, user_id=owner_id, turn_id=first_id)
+            activate_conversation_execution_fence(db, user_id=owner_id, turn_id=first_id, expected_session_version=1)
         assert not db.in_transaction()
 
         with factory.begin() as update_db:
@@ -1768,7 +1768,7 @@ def test_execution_fence_activation_binds_claim_and_allocates_monotonic_session_
             db, user_id=owner_id, session_id=session_id,
             turn_id=second_id, expected_session_version=1,
         )
-        second = activate_conversation_execution_fence(db, user_id=owner_id, turn_id=second_id)
+        second = activate_conversation_execution_fence(db, user_id=owner_id, turn_id=second_id, expected_session_version=1)
         assert second.generation == 2
         assert second.execution_id != first.execution_id
         with factory() as verify:
@@ -1791,8 +1791,8 @@ def test_new_session_fence_is_turn_scoped_and_needs_no_claim(turn_db):
             db.flush()
             ids.append(turn.id)
     with factory() as db:
-        first = activate_conversation_execution_fence(db, user_id=owner_id, turn_id=ids[0])
-        second = activate_conversation_execution_fence(db, user_id=owner_id, turn_id=ids[1])
+        first = activate_conversation_execution_fence(db, user_id=owner_id, turn_id=ids[0], expected_session_version=None)
+        second = activate_conversation_execution_fence(db, user_id=owner_id, turn_id=ids[1], expected_session_version=None)
         assert first.session_id is None and second.session_id is None
         assert first.generation == second.generation == 1
         assert first.execution_id != second.execution_id
@@ -1802,6 +1802,45 @@ def test_new_session_fence_is_turn_scoped_and_needs_no_claim(turn_db):
         assert first_row.generation_scope_id == ids[0]
         assert second_row.generation_scope_id == ids[1]
         assert db.get(ConversationSessionTurnClaim, uuid4()) is None
+
+
+def test_execution_fence_activation_requires_the_observed_session_version(turn_db):
+    _engine, factory = turn_db
+    owner_id = _user(factory)
+    session_id = _session(factory, owner_id)
+    with factory.begin() as db:
+        turn = _turn(
+            user_id=owner_id,
+            key=str(uuid4()),
+            fingerprint=fingerprint_chat_request("stale activation version", session_id),
+            session_id=session_id,
+        )
+        db.add(turn)
+        db.flush()
+        turn_id = turn.id
+    with factory() as db:
+        assert claim_conversation_session_turn(
+            db, user_id=owner_id, session_id=session_id,
+            turn_id=turn_id, expected_session_version=1,
+        )
+    with factory.begin() as db:
+        db.execute(update(ConversationSession).where(
+            ConversationSession.id == session_id
+        ).values(version=2))
+    with factory() as db:
+        for invalid_version in (None, True, 0, -1, "2", 1):
+            with pytest.raises(ConversationExecutionFenceConflict):
+                activate_conversation_execution_fence(
+                    db, user_id=owner_id, turn_id=turn_id,
+                    expected_session_version=invalid_version,
+                )
+            assert not db.in_transaction()
+    with factory() as db:
+        assert db.get(ConversationTurn, turn_id).execution_started_at is None
+        assert db.get(ConversationSession, session_id).execution_generation == 0
+        claim = db.get(ConversationSessionTurnClaim, session_id)
+        assert claim is not None and claim.active_turn_id == turn_id
+        assert db.scalar(select(ConversationExecutionFence.execution_id)) is None
 
 
 @pytest.mark.parametrize("status,marker", [
@@ -1831,10 +1870,10 @@ def test_execution_fence_rejects_legacy_marker_wrong_owner_and_terminal_turns(
         turn_id = turn.id
     with factory() as db:
         with pytest.raises(ConversationExecutionFenceConflict):
-            activate_conversation_execution_fence(db, user_id=uuid4(), turn_id=turn_id)
+            activate_conversation_execution_fence(db, user_id=uuid4(), turn_id=turn_id, expected_session_version=1)
         assert not db.in_transaction()
         with pytest.raises(ConversationExecutionFenceConflict):
-            activate_conversation_execution_fence(db, user_id=owner_id, turn_id=turn_id)
+            activate_conversation_execution_fence(db, user_id=owner_id, turn_id=turn_id, expected_session_version=1)
         assert not db.in_transaction()
         assert db.scalar(select(ConversationExecutionFence.execution_id)) is None
         assert db.get(ConversationSession, session_id).execution_generation == 0
@@ -1859,7 +1898,7 @@ def test_execution_fence_finish_is_conditional_and_terminal(turn_db):
             db, user_id=owner_id, session_id=session_id,
             turn_id=turn_id, expected_session_version=1,
         )
-        identity = activate_conversation_execution_fence(db, user_id=owner_id, turn_id=turn_id)
+        identity = activate_conversation_execution_fence(db, user_id=owner_id, turn_id=turn_id, expected_session_version=1)
         with pytest.raises(ConversationExecutionFenceConflict):
             finish_conversation_execution_fence(
                 db, user_id=owner_id, turn_id=turn_id,
@@ -1879,7 +1918,7 @@ def test_execution_fence_finish_is_conditional_and_terminal(turn_db):
         assert db.get(ConversationExecutionFence, identity.execution_id).state == "FINISHED"
         db.rollback()
         with pytest.raises(ConversationExecutionFenceConflict):
-            activate_conversation_execution_fence(db, user_id=owner_id, turn_id=turn_id)
+            activate_conversation_execution_fence(db, user_id=owner_id, turn_id=turn_id, expected_session_version=1)
         assert not db.in_transaction()
         with pytest.raises(ConversationExecutionFenceConflict):
             revoke_conversation_execution_fence(
@@ -1916,7 +1955,7 @@ def test_execution_fence_activation_failure_rolls_back_marker_and_generation(tur
         ))
     with factory() as db:
         with pytest.raises(IntegrityError):
-            activate_conversation_execution_fence(db, user_id=owner_id, turn_id=turn_id)
+            activate_conversation_execution_fence(db, user_id=owner_id, turn_id=turn_id, expected_session_version=1)
         assert not db.in_transaction()
     with factory() as db:
         assert db.get(ConversationTurn, turn_id).execution_started_at is None
@@ -1943,7 +1982,7 @@ def test_reconciliation_atomically_revokes_matching_execution_fence(turn_db):
             db, user_id=owner_id, session_id=session_id,
             turn_id=turn_id, expected_session_version=1,
         )
-        identity = activate_conversation_execution_fence(db, user_id=owner_id, turn_id=turn_id)
+        identity = activate_conversation_execution_fence(db, user_id=owner_id, turn_id=turn_id, expected_session_version=1)
         audit = reconcile_conversation_turn(
             db, user_id=owner_id, turn_id=turn_id, expected_status="IN_PROGRESS",
             operator_id="operator-42", reason_code="OPERATOR_REVIEW_COMPLETE",
@@ -1987,7 +2026,7 @@ def test_execution_fence_concurrent_duplicate_activation_has_one_winner(turn_db)
         with factory() as db:
             barrier.wait()
             try:
-                return activate_conversation_execution_fence(db, user_id=owner_id, turn_id=turn_id)
+                return activate_conversation_execution_fence(db, user_id=owner_id, turn_id=turn_id, expected_session_version=1)
             except ConversationExecutionFenceConflict:
                 return None
 
@@ -2067,7 +2106,7 @@ def test_fence_activation_and_claim_release_serialize_without_active_fence_orpha
         operation_context.operation = "activation"
         with factory() as db:
             try:
-                activate_conversation_execution_fence(db, user_id=owner_id, turn_id=turn_id)
+                activate_conversation_execution_fence(db, user_id=owner_id, turn_id=turn_id, expected_session_version=1)
                 assert not db.in_transaction()
                 return "activated"
             except ConversationExecutionFenceConflict:
@@ -2202,7 +2241,7 @@ def test_execution_fence_revision_08_migration_upgrade_downgrade_reupgrade(tmp_p
             assert db.scalar(select(ConversationExecutionFence.execution_id)) is None
             db.rollback()
             with pytest.raises(ConversationExecutionFenceConflict):
-                activate_conversation_execution_fence(db, user_id=owner_id, turn_id=turn_id)
+                activate_conversation_execution_fence(db, user_id=owner_id, turn_id=turn_id, expected_session_version=1)
 
         command.downgrade(alembic, "20261225_07")
         with engine.connect() as connection:
@@ -2239,7 +2278,7 @@ def test_execution_fence_revision_08_migration_upgrade_downgrade_reupgrade(tmp_p
                 turn_id=live_turn_id, expected_session_version=1,
             )
             live_identity = activate_conversation_execution_fence(
-                db, user_id=owner_id, turn_id=live_turn_id
+                db, user_id=owner_id, turn_id=live_turn_id, expected_session_version=1
             )
         with pytest.raises(RuntimeError, match="execution-fence records exist"):
             command.downgrade(alembic, "20261225_07")

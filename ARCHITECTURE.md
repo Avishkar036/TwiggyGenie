@@ -110,15 +110,20 @@ required UUID `Idempotency-Key` is canonicalized per authenticated user, and the
 unique database key prevents duplicate reservations.
 
 Before graph invocation, the route commits the turn's nullable
-`execution_started_at` marker. Failures before that durable transition may remove
-only the matching unstarted reservation. After the transition, any failure is
-treated as potentially executed: it is marked `UNCERTAIN` where possible, retained
-in the ledger, and never automatically replayed or deleted. The timestamp proves
-that execution was authorized to begin; it does not prove that an MCP operation
-occurred. An `IN_PROGRESS` row with a marker is potentially executed after a crash.
-No age-based release or retry is performed. Session-state persistence and the
-completed response snapshot are committed with the turn's `COMPLETED` status in
-one transaction; the route returns success only after that commit.
+`execution_started_at` marker together with its server-generated execution fence.
+Existing-session activation checks the exact claim and the session version read
+for the request; new-session activation is scoped to the reserved turn. Failures
+before a definite activation may remove only the matching still-unstarted
+reservation. An ambiguous activation outcome never invokes the graph and keeps
+the idempotency record blocked. After activation, execution or finalization
+failures atomically mark the turn `UNCERTAIN` and revoke its exact active fence
+where possible; an existing-session claim remains held. Nothing automatically
+replays, deletes, or releases an uncertain turn. The timestamp proves only that
+execution was authorized to begin, not that an MCP operation occurred. An
+`IN_PROGRESS` row with a marker is potentially executed after a crash. No
+age-based release or retry is performed. Session-state persistence, the completed
+response snapshot, `COMPLETED` status, fence finish, and matching claim release
+commit in one transaction; the route returns success only after that commit.
 
 Turn rows use a composite `(session_id, user_id)` foreign key so an attached
 conversation session must belong to the same user. Deleting a conversation
@@ -147,9 +152,9 @@ Existing `IN_PROGRESS` rows are backfilled with their creation timestamp because
 they predate the marker and cannot be proven not to have reached graph or Commerce
 execution. A legacy `IN_PROGRESS` row with a null marker must still be treated
 conservatively as potentially executed; null alone is never permission to retry.
-The marker and, for existing sessions, the active claim are short, committed
-database transitions completed before network execution; no database transaction
-is held open across Groq/MCP.
+The marker and fence, with the exact active claim for existing sessions, are short,
+committed database transitions completed before network execution; no database
+transaction is held open across Groq/MCP.
 
 Revision `20261225_07` adds the terminal `RECONCILED` turn status and an
 append-only `conversation_turn_reconciliation_audits` record. Reconciliation is
@@ -189,8 +194,8 @@ Commerce schema already exists. A fresh PostgreSQL database therefore needs a pr
 baseline schema migration before `alembic upgrade head` can be used as a complete
 installation path. Do not treat `create_all()` as a substitute for that migration.
 
-Revision `20261225_08` is a database foundation for future execution fencing; it is
-not connected to chat execution, MCP grants, or Commerce checks. It adds
+Revision `20261225_08` introduced the durable fence schema, which Phase 5D.1 now
+integrates with the authenticated chat lifecycle. It adds
 `conversation_sessions.execution_generation` (starting at zero) and
 `conversation_execution_fences`. An existing-session activation allocates the next
 session-scoped generation and stores one server-generated opaque execution ID,
@@ -201,14 +206,23 @@ the unique turn and execution IDs keep that value distinct from other turns.
 No fence is backfilled. A legacy execution marker without a fence remains unresolved
 and grants no authority.
 
-The isolated service can check an exact owner/turn/session/execution-ID/generation
-tuple and conditionally transition an ACTIVE fence to `REVOKED` or `FINISHED`.
-The current chat route still uses only `execution_started_at`; it does not receive
-or forward the new identity. The existing internal reconciliation service revokes
-an associated active fence in the same transaction as reconciliation, claim release,
-and audit insertion. Future chat finalization must finish the fence in the same
-transaction as session state, completed response/status, and matching claim release.
-The schema does not yet prove that every ACTIVE fence retains a claim after
+The authenticated chat route now activates this fence instead of using the legacy
+marker-only operation. Fence identity remains server-side and is not passed to the
+LLM or placed in model-visible tool arguments. Activation commits the execution
+marker and ACTIVE fence atomically before LangGraph is invoked. Existing-session
+activation requires the exact active claim and the request's expected session
+version; new-session turns receive a turn-scoped fence without a session claim.
+After successful graph execution, the route commits validated session state and
+version, the minimal completed response, COMPLETED status, ACTIVE-to-FINISHED
+transition, and exact claim release in one transaction. If execution or
+finalization fails after activation, it atomically marks the turn UNCERTAIN and
+revokes the exact ACTIVE fence while retaining any session claim. An uncertain
+turn is never automatically replayed. A failed uncertainty transaction is
+fail-closed: the claim is not released and no graph retry occurs.
+
+The existing internal reconciliation service also revokes an associated active
+fence in the same transaction as reconciliation, claim release, and audit
+insertion. The schema does not prove that every ACTIVE fence retains a claim after
 activation, nor does it provide remote enforcement. No fence is a signed grant and
 no MCP header is introduced in this revision.
 Fence activation, claim release, and reconciliation now serialize on the same
@@ -236,10 +250,11 @@ using a fresh database session.
 
 **WORK IN PROGRESS — not production-ready.** The service-level activation/release
 race is addressed by the shared session-row write serialization protocol above,
-but PostgreSQL behavior has not yet been integration-tested. External fence
-enforcement is still absent, and the chat route does not yet pass execution
-identities to MCP or Commerce. Do not treat this foundation as preventing a live
-worker from performing side effects after reconciliation.
+but PostgreSQL behavior has not yet been integration-tested. The chat lifecycle
+now manages durable local fence state, but MCP and Commerce do **not** yet receive
+or enforce execution identities. Revocation therefore does not stop an already
+running worker from issuing further MCP calls or producing Commerce side effects.
+Do not treat this milestone as external execution fencing.
 
 Later enforcement must cover every authenticated path that can trigger a local
 Commerce write: MCP calls and direct Commerce API calls to cart mutation
