@@ -3,6 +3,8 @@ import type { ChatMode } from '../types/chat'
 import { DEMO_RESTAURANTS } from '../data/demoRestaurants'
 import { DEMO_DISHES } from '../data/demoMenus'
 import type { DemoDishFixture, DemoRestaurantFixture } from '../types/restaurant'
+import type { DemoCartState } from '../types/demoCart'
+import { DemoCartPanel } from './DemoCartPanel'
 
 export type LiveRestaurantPanelState = 'unavailable' | 'loading' | 'error'
 
@@ -31,10 +33,12 @@ interface DemoMenuViewProps {
   restaurant: DemoRestaurantFixture
   dishes: readonly DemoDishFixture[]
   onBack: () => void
+  onAdd: (dish: DemoDishFixture, origin: HTMLButtonElement) => void
+  actionsDisabled: boolean
   headingRef: React.RefObject<HTMLHeadingElement | null>
 }
 
-function DemoMenuView({ restaurant, dishes, onBack, headingRef }: DemoMenuViewProps) {
+function DemoMenuView({ restaurant, dishes, onBack, onAdd, actionsDisabled, headingRef }: DemoMenuViewProps) {
   const [category, setCategory] = useState('')
   const categories = useMemo(() => [...new Set(dishes.map((dish) => dish.category))].sort(), [dishes])
   const filteredDishes = category ? dishes.filter((dish) => dish.category === category) : dishes
@@ -44,7 +48,7 @@ function DemoMenuView({ restaurant, dishes, onBack, headingRef }: DemoMenuViewPr
 
   return (
     <section className="restaurant-menu" aria-labelledby="restaurant-menu-heading">
-      <button className="restaurant-back" type="button" onClick={onBack}>Back to restaurants</button>
+      <button className="restaurant-back" type="button" disabled={actionsDisabled} onClick={onBack}>Back to restaurants</button>
       <p className="restaurant-menu-demo-label">DEMO MENU - FICTIONAL DISHES AND PRICES</p>
       <h2 id="restaurant-menu-heading" className="restaurant-menu__title" ref={headingRef} tabIndex={-1}>
         {restaurant.name}
@@ -55,7 +59,7 @@ function DemoMenuView({ restaurant, dishes, onBack, headingRef }: DemoMenuViewPr
       {dishes.length > 0 && (
         <label className="restaurant-filter restaurant-menu__category-filter">
           <span>Filter menu by category</span>
-          <select value={category} onChange={(event) => setCategory(event.target.value)}>
+          <select value={category} disabled={actionsDisabled} onChange={(event) => setCategory(event.target.value)}>
             <option value="">All categories</option>
             {categories.map((item) => <option key={item} value={item}>{item}</option>)}
           </select>
@@ -93,6 +97,9 @@ function DemoMenuView({ restaurant, dishes, onBack, headingRef }: DemoMenuViewPr
                         {dish.dietaryTags.map((tag) => <li key={tag}>{tag}</li>)}
                       </ul>
                     )}
+                    <button className="demo-cart__add" type="button" disabled={actionsDisabled} onClick={(event) => onAdd(dish, event.currentTarget)}>
+                      Add to demo cart
+                    </button>
                   </article>
                 ))}
               </div>
@@ -104,14 +111,35 @@ function DemoMenuView({ restaurant, dishes, onBack, headingRef }: DemoMenuViewPr
   )
 }
 
+type CartConfirmation = { kind: 'replace'; dishId: string } | { kind: 'clear' }
+
 function RestaurantDiscoveryView({ mode, liveState = 'unavailable' }: RestaurantDiscoveryProps) {
   const [search, setSearch] = useState('')
   const [city, setCity] = useState('')
   const [cuisine, setCuisine] = useState('')
   const [selectedRestaurantId, setSelectedRestaurantId] = useState<string | null>(null)
+  const [demoCart, setDemoCart] = useState<DemoCartState | null>(null)
+  const [cartConfirmation, setCartConfirmation] = useState<CartConfirmation | null>(null)
+  const demoCartRef = useRef<DemoCartState | null>(null)
+  const cartConfirmationRef = useRef<CartConfirmation | null>(null)
   const menuHeadingRef = useRef<HTMLHeadingElement>(null)
   const discoveryHeadingRef = useRef<HTMLHeadingElement>(null)
+  const cartHeadingRef = useRef<HTMLHeadingElement>(null)
+  const confirmationActionRef = useRef<HTMLButtonElement>(null)
+  const returnFocusRef = useRef<HTMLButtonElement | null>(null)
+  const wasConfirmingCartAction = useRef(false)
   const wasInMenu = useRef(false)
+  const focusCartAfterRemoval = useRef(false)
+
+  const commitDemoCart = (next: DemoCartState | null) => {
+    demoCartRef.current = next
+    setDemoCart(next)
+  }
+
+  const setConfirmation = (next: CartConfirmation | null) => {
+    cartConfirmationRef.current = next
+    setCartConfirmation(next)
+  }
 
   const selectedRestaurant = mode === 'demo'
     ? DEMO_RESTAURANTS.find((restaurant) => restaurant.id === selectedRestaurantId)
@@ -122,6 +150,25 @@ function RestaurantDiscoveryView({ mode, liveState = 'unavailable' }: Restaurant
     else if (wasInMenu.current) discoveryHeadingRef.current?.focus()
     wasInMenu.current = Boolean(selectedRestaurant)
   }, [selectedRestaurant])
+
+  useEffect(() => {
+    if (cartConfirmation) {
+      confirmationActionRef.current?.focus()
+      wasConfirmingCartAction.current = true
+    } else if (wasConfirmingCartAction.current) {
+      if (returnFocusRef.current?.isConnected) returnFocusRef.current.focus()
+      else cartHeadingRef.current?.focus()
+      returnFocusRef.current = null
+      wasConfirmingCartAction.current = false
+    }
+  }, [cartConfirmation])
+
+  useEffect(() => {
+    if (focusCartAfterRemoval.current) {
+      cartHeadingRef.current?.focus()
+      focusCartAfterRemoval.current = false
+    }
+  }, [demoCart])
 
   const cities = useMemo(() => [...new Set(DEMO_RESTAURANTS.map((restaurant) => restaurant.city))].sort(), [])
   const cuisines = useMemo(() => [...new Set(DEMO_RESTAURANTS.map((restaurant) => restaurant.cuisine))].sort(), [])
@@ -138,6 +185,68 @@ function RestaurantDiscoveryView({ mode, liveState = 'unavailable' }: Restaurant
     setSearch('')
     setCity('')
     setCuisine('')
+  }
+
+  const addDemoDish = (dish: DemoDishFixture, origin: HTMLButtonElement) => {
+    if (cartConfirmationRef.current) return
+    const current = demoCartRef.current
+    if (current && current.restaurantId !== dish.demoRestaurantId) {
+      returnFocusRef.current = origin
+      setConfirmation({ kind: 'replace', dishId: dish.id })
+      return
+    }
+    if (!current) {
+      commitDemoCart({ restaurantId: dish.demoRestaurantId, lines: [{ dishId: dish.id, quantity: 1 }] })
+      return
+    }
+    const existing = current.lines.find((line) => line.dishId === dish.id)
+    if (!existing) {
+      commitDemoCart({ ...current, lines: [...current.lines, { dishId: dish.id, quantity: 1 }] })
+    } else if (existing.quantity < Number.MAX_SAFE_INTEGER) {
+      commitDemoCart({
+        ...current,
+        lines: current.lines.map((line) => line.dishId === dish.id ? { ...line, quantity: line.quantity + 1 } : line),
+      })
+    }
+  }
+
+  const changeQuantity = (dishId: string, delta: -1 | 1) => {
+    if (cartConfirmationRef.current) return
+    const current = demoCartRef.current
+    if (!current) return
+    commitDemoCart({
+      ...current,
+      lines: current.lines.map((line) => line.dishId === dishId
+        ? { ...line, quantity: Math.max(1, Math.min(Number.MAX_SAFE_INTEGER, line.quantity + delta)) }
+        : line),
+    })
+  }
+
+  const removeDemoDish = (dishId: string) => {
+    if (cartConfirmationRef.current) return
+    const current = demoCartRef.current
+    if (!current) return
+    const lines = current.lines.filter((line) => line.dishId !== dishId)
+    focusCartAfterRemoval.current = true
+    commitDemoCart(lines.length ? { ...current, lines } : null)
+  }
+
+  const confirmCartAction = () => {
+    const confirmation = cartConfirmationRef.current
+    if (!confirmation) return
+    setConfirmation(null)
+    if (confirmation.kind === 'clear') {
+      commitDemoCart(null)
+    } else {
+      const dish = DEMO_DISHES.find((item) => item.id === confirmation.dishId)
+      if (dish) commitDemoCart({ restaurantId: dish.demoRestaurantId, lines: [{ dishId: dish.id, quantity: 1 }] })
+    }
+  }
+
+  const requestClearCart = (origin: HTMLButtonElement) => {
+    if (!demoCartRef.current || cartConfirmationRef.current) return
+    returnFocusRef.current = origin
+    setConfirmation({ kind: 'clear' })
   }
 
   return (
@@ -158,6 +267,8 @@ function RestaurantDiscoveryView({ mode, liveState = 'unavailable' }: Restaurant
                 restaurant={selectedRestaurant}
                 dishes={DEMO_DISHES.filter((dish) => dish.demoRestaurantId === selectedRestaurant.id)}
                 onBack={() => setSelectedRestaurantId(null)}
+                onAdd={addDemoDish}
+                actionsDisabled={Boolean(cartConfirmation)}
                 headingRef={menuHeadingRef}
               />
             ) : (
@@ -224,6 +335,35 @@ function RestaurantDiscoveryView({ mode, liveState = 'unavailable' }: Restaurant
                   </div>
                 )}
               </>
+            )}
+            <DemoCartPanel
+              cart={demoCart}
+              restaurant={DEMO_RESTAURANTS.find((item) => item.id === demoCart?.restaurantId)}
+              dishes={DEMO_DISHES}
+              onIncrease={(dishId) => changeQuantity(dishId, 1)}
+              onDecrease={(dishId) => changeQuantity(dishId, -1)}
+              onRemove={removeDemoDish}
+              headingRef={cartHeadingRef}
+              disabled={Boolean(cartConfirmation)}
+              onClear={requestClearCart}
+            />
+            {cartConfirmation && (
+              <section className="demo-cart-confirmation" role="alert" aria-live="assertive" aria-labelledby="demo-cart-confirmation-title">
+                <h3 id="demo-cart-confirmation-title">
+                  {cartConfirmation.kind === 'clear' ? 'Clear the demo cart?' : 'Replace the demo cart?'}
+                </h3>
+                <p>
+                  {cartConfirmation.kind === 'clear'
+                    ? 'This removes all fictional items from this in-memory demo cart.'
+                    : 'A demo cart can contain one fictional restaurant at a time. Replacing it removes the current fictional items.'}
+                </p>
+                <div className="demo-cart-confirmation__actions">
+                  <button type="button" onClick={() => setConfirmation(null)}>Keep current cart</button>
+                  <button ref={confirmationActionRef} type="button" onClick={confirmCartAction}>
+                    {cartConfirmation.kind === 'clear' ? 'Clear demo cart' : 'Replace demo cart'}
+                  </button>
+                </div>
+              </section>
             )}
           </>
         )}

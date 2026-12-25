@@ -104,6 +104,29 @@ The endpoint supports optional `veg_type`, `jain_friendly`, `max_price`,
 `max_spice_level`, `skip`, and `limit` filters. The backend schema has no dish
 description or category fields; those exist only in the local Demo fixture.
 
+## Demo cart
+
+Demo menu dishes can be added to a fictional cart held only in React memory.
+It shows one restaurant at a time, quantities, removal, a confirmed clear, and
+a subtotal calculated from fixture decimal strings as integer paise. Adding a
+dish from another demo restaurant asks before replacing the current items.
+Every line and subtotal is labeled illustrative; there is no checkout, payment,
+order, cancel, or tracking action. The cart is cleared when switching to Live
+mode (the mode-keyed UI remounts) or refreshing the page. Returning to Demo
+starts with an empty cart. No demo ID or cart state is sent to chat or Commerce.
+
+For a future Live cart, Commerce currently exposes authenticated `GET
+/api/cart`, `POST /api/cart/items`, `PATCH /api/cart/items/{item_id}`, and
+`DELETE /api/cart/items/{item_id}`. The GET can create an empty active cart.
+`CartAddItemRequest` accepts only a real catalog `dish_id` matching `D` plus
+four digits and a strict positive integer `quantity`; the backend uses the
+catalog price, not a client price. `CartResponse` contains cart IDs, owner,
+status, version, timestamps, restaurant ID (nullable), items (ID, dish ID,
+quantity, unit-price snapshot), subtotal, and validation warnings. Decimal
+unit prices and subtotal serialize as JSON strings. Only real Live catalog IDs
+and requested quantities could map to cart writes later; fictional fixture IDs
+and sample prices are not compatible or authoritative.
+
 ## Integration test coverage
 
 Run the React integration tests with `npm run test`. They render the actual

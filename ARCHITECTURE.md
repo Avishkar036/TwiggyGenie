@@ -341,3 +341,27 @@ rating are Decimal JSON strings. Menu query filters are `veg_type`,
 backend does not currently provide dish description or category fields; only
 the clearly fictional Demo fixture supplies them. No Live menu integration is
 implemented in this step.
+
+### Phase 6C.3 Demo cart
+
+The fictional cart is React state only. It enforces one demo restaurant per
+cart, requires explicit confirmation to replace a different restaurant's
+contents, and requires confirmation to clear all lines. Quantities and removal
+operate only on fixture IDs. Subtotals are computed from decimal fixture
+strings into integer paise (`bigint`) before formatting as INR. Switching to
+Live mode remounts the discovery component and clears the Demo cart; returning
+to Demo begins empty. Browser refresh also clears it. No cart data or demo ID is
+sent to chat, Commerce, or another service. There are no checkout, payment,
+order placement, cancellation, or tracking actions.
+
+The existing authenticated Commerce cart contracts are not changed. `GET
+/api/cart` returns `CartResponse` and may create an empty active cart.
+`POST /api/cart/items` takes a catalog `dish_id` (`D` followed by four digits)
+and a strict positive integer `quantity`; the backend snapshots the real
+catalog price. PATCH quantity and DELETE item endpoints operate on actual cart
+item IDs. `CartResponse` extends cart state with subtotal and validation
+warnings; cart/item/owner IDs, version, status and timestamps are present in
+that response. Unit prices and subtotal are Decimal JSON strings. A future
+Live cart can map only real catalog dish IDs and quantities; client-side Demo
+prices cannot establish Commerce prices, and the backend remains authoritative
+for dietary validation, one-restaurant enforcement, and price snapshots.
