@@ -258,11 +258,21 @@ The React + TypeScript frontend lives in `frontend/` and is scaffolded with Vite
 From that directory, run `npm install` and `npm run dev` to start the local UI
 (Vite prints the local URL, normally `http://localhost:5173`). Use `npm run build`
 for a production build, `npm run lint` for static checks, and `npm run test` for
-the offline demo-reply tests. `frontend/.env.example` documents the non-secret
-`VITE_API_BASE_URL` placeholder for the later API integration. The current UI is
-only a deterministic demo: it does not call the backend, search live restaurants,
-or place an order. It stores chat messages only in in-memory component state and
-does not persist JWTs or bearer tokens in browser storage.
+the offline frontend tests. Copy `frontend/.env.example` to `frontend/.env.local`
+to set the non-secret `VITE_API_BASE_URL` (normally `http://localhost:8000`). Set
+`CORS_ALLOWED_ORIGINS=["http://localhost:5173"]` in ignored `backend/.env` or the
+backend process environment. CORS permits only explicitly configured origins and
+does not replace JWT authorization.
+
+The current chat composer remains a deterministic demo: it does not call the
+backend, search live restaurants, or place an order. A separate typed API client
+defines the future request contract but is not wired into the composer. The
+explicit Dev access control calls `POST /api/eval/token` only after a user click.
+That development endpoint creates a new evaluation user record plus an expiring
+JWT; it is not production login, and the evaluation user is not automatically
+deleted. The returned JWT is kept only in React component memory, never displayed,
+logged, or stored in browser storage. Refresh or clear removes it; failures do
+not automatically request another one. No live API mode switching occurs yet.
 
 The chat graph's current executable tool allowlist is explicitly limited to
 `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, and `preview_order`.

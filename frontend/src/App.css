@@ -35,6 +35,17 @@
 .topbar { display: flex; align-items: center; justify-content: flex-end; min-height: 73px; padding: 0 clamp(20px, 4vw, 58px); border-bottom: 1px solid var(--line); background: rgb(255 255 255 / 46%); }
 .brand-lockup--mobile { display: none; }
 .topbar__right { display: flex; align-items: center; gap: 20px; }
+.dev-auth { position: relative; }
+.dev-auth > summary { padding: 8px 10px; border: 1px solid #eee6d8; border-radius: 9px; color: #725b37; background: #fffaf1; font-size: 9px; font-weight: 650; cursor: pointer; list-style: none; }
+.dev-auth > summary::-webkit-details-marker { display: none; }
+.dev-auth > summary::before { margin-right: 5px; color: #bd8d4a; content: '•'; }
+.dev-auth__panel { position: absolute; top: calc(100% + 8px); right: 0; z-index: 4; display: grid; width: min(290px, calc(100vw - 28px)); gap: 10px; padding: 14px; border: 1px solid #e9e2d4; border-radius: 13px; background: #fffdfa; box-shadow: 0 12px 30px rgb(44 43 34 / 12%); }
+.dev-auth__copy { margin: 0; color: #77776d; font-size: 10px; line-height: 1.5; }
+.dev-auth__actions { display: flex; gap: 6px; }
+.dev-auth__actions button { min-height: 32px; padding: 0 9px; border: 1px solid #e4d5b9; border-radius: 8px; color: #725b37; background: #fff; font: inherit; font-size: 9px; font-weight: 650; cursor: pointer; }
+.dev-auth__actions button:disabled { cursor: progress; opacity: 0.6; }
+.dev-auth__actions .dev-auth__clear { color: #74776e; background: transparent; }
+.dev-auth__status { margin: 0; color: #6a715f; font-size: 9px; }
 .topbar__privacy { color: #838880; font-size: 11px; }
 .topbar__privacy span { margin-right: 5px; color: var(--leaf); font-size: 16px; }
 .topbar__new-chat { display: none; align-items: center; gap: 5px; padding: 8px 11px; border: 1px solid var(--line); border-radius: 10px; color: #50594e; background: #fff; font: inherit; font-size: 11px; font-weight: 650; cursor: pointer; }
@@ -128,6 +139,7 @@
   .brand-lockup--mobile .brand-mark { width: 34px; height: 34px; border-radius: 11px; }
   .brand-lockup--mobile .brand-mark svg { width: 23px; height: 23px; }
   .topbar__right { gap: 8px; }
+  .dev-auth > summary { padding: 7px; font-size: 8px; }
   .topbar__privacy { display: none; }
   .topbar__new-chat { display: inline-flex; }
   .chat-page { width: calc(100% - 20px); min-height: 0; padding: 20px 0 10px; }

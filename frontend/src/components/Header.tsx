@@ -1,4 +1,5 @@
 import { BrandMark } from './BrandMark'
+import { DevelopmentAuthPanel } from './DevelopmentAuthPanel'
 
 interface HeaderProps {
   onNewChat: () => void
@@ -13,6 +14,7 @@ export function Header({ onNewChat, disabled }: HeaderProps) {
         <span>Twiggy <b>Genie</b></span>
       </a>
       <div className="topbar__right">
+        <DevelopmentAuthPanel />
         <span className="topbar__privacy"><span aria-hidden="true">◌</span> Your kitchen, your call</span>
         <button className="topbar__new-chat" type="button" onClick={onNewChat} disabled={disabled}>
           <span aria-hidden="true">＋</span> New chat
