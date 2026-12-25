@@ -1,0 +1,313 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import App from './App'
+
+Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+
+const SESSION = 'c16f60ac-77fa-4bf0-9fbc-e49dc0b77583'
+const liveResponse = {
+  session_id: SESSION,
+  assistant_message: 'A verified assistant reply.',
+  conversation_stage: 'DISCOVERY',
+  pending_clarification_question: null,
+  missing_required_information: [],
+}
+
+describe('chat mode integration', () => {
+  let container: HTMLDivElement
+  let root: Root
+  let fetchMock: ReturnType<typeof vi.fn>
+
+  beforeEach(() => {
+    container = document.createElement('div')
+    document.body.append(container)
+    root = createRoot(container)
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() })
+    fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/eval/token')) {
+        return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
+      }
+      return new Response(JSON.stringify(liveResponse), { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+  })
+
+  afterEach(() => {
+    act(() => root.unmount())
+    container.remove()
+    localStorage.clear()
+    sessionStorage.clear()
+    document.cookie = ''
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  const mount = async () => act(async () => { root.render(<App />) })
+  const button = (name: string) => Array.from(container.querySelectorAll('button')).find((item) => item.textContent?.trim() === name)
+  const settle = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve() }
+  const click = async (name: string) => act(async () => { button(name)?.click(); await settle() })
+  const chooseMode = async (mode: 'Demo' | 'Live') => click(mode)
+
+  const createIdentity = async () => {
+    await act(async () => { container.querySelector('summary')?.click() })
+    const create = Array.from(container.querySelectorAll('button')).find((item) => item.textContent?.includes('Create temporary'))
+    await act(async () => {
+      create?.click()
+      await settle()
+    })
+  }
+
+  const fillMessage = (message: string) => {
+    const textarea = container.querySelector('textarea')!
+    textarea.value = message
+    textarea.dispatchEvent(new Event('input', { bubbles: true }))
+    return textarea
+  }
+
+  const submit = async (message: string) => {
+    await act(async () => {
+      fillMessage(message)
+      container.querySelector('form')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      await settle()
+    })
+  }
+
+  const chatCalls = () => fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/api/agent/chat')) as unknown as Array<[RequestInfo | URL, RequestInit]>
+
+  it('keeps Demo as the default and leaves deterministic demo behavior disconnected from the API', async () => {
+    vi.useFakeTimers()
+    await mount()
+    expect(button('Demo')?.getAttribute('aria-pressed')).toBe('true')
+    expect(button('Live')?.getAttribute('aria-pressed')).toBe('false')
+    expect(container.textContent).toContain('Demo mode uses scripted responses')
+    await submit('Find pizza in Pune')
+    await act(async () => { vi.advanceTimersByTime(700) })
+    expect(container.textContent).toContain('Demo response:')
+    expect(container.textContent).toContain('DEMO')
+    expect(chatCalls()).toHaveLength(0)
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('shows distinct empty-chat guidance for Live without inventing restaurant or order results', async () => {
+    await mount()
+    await chooseMode('Live')
+    expect(container.textContent).toContain('Live mode connects to the authenticated backend')
+    expect(container.textContent).toContain('Restaurant data may be unavailable')
+    expect(container.textContent).toContain('does not place orders')
+    expect(container.textContent).not.toContain('replies are scripted demo behavior')
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('keeps Enter-to-send and Shift+Enter-for-newline keyboard behavior', async () => {
+    await mount()
+    const textarea = fillMessage('keyboard message')
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true }))
+    })
+    expect(container.querySelectorAll('.message--user')).toHaveLength(0)
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+      await settle()
+    })
+    expect(container.querySelectorAll('.message--user')).toHaveLength(1)
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('requires an explicit in-memory identity, omits session_id first, and sends it on follow-up', async () => {
+    await mount()
+    await chooseMode('Live')
+    expect(container.querySelector('textarea')?.disabled).toBe(true)
+    await createIdentity()
+    expect(container.querySelector('textarea')?.disabled).toBe(false)
+    await submit('Find pizza in Pune')
+    await submit('Show vegetarian options')
+
+    const calls = chatCalls()
+    expect(calls).toHaveLength(2)
+    expect(calls[0][1].body).toBe(JSON.stringify({ message: 'Find pizza in Pune' }))
+    expect(calls[1][1].body).toBe(JSON.stringify({ message: 'Show vegetarian options', session_id: SESSION }))
+    const keys = calls.map(([, init]) => new Headers(init.headers).get('Idempotency-Key'))
+    expect(keys.every((key) => key && /^[0-9a-f-]{36}$/i.test(key))).toBe(true)
+    expect(new Set(keys).size).toBe(2)
+    expect(new Headers(calls[0][1].headers).get('Authorization')).toBe('Bearer temporary-dev-token')
+    expect(container.textContent).toContain('LIVE')
+    expect(container.textContent).toContain('A verified assistant reply.')
+    expect(document.activeElement).toBe(container.querySelector('textarea'))
+  })
+
+  it('resends an explicit same-key retry with the exact payload and renders a replay only once', async () => {
+    let chatCount = 0
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/eval/token')) {
+        return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
+      }
+      chatCount += 1
+      return chatCount === 1
+        ? new Response(JSON.stringify({ detail: 'private failure detail' }), { status: 503 })
+        : new Response(JSON.stringify(liveResponse), { status: 200 })
+    })
+    await mount()
+    await chooseMode('Live')
+    await createIdentity()
+    await submit('Keep this exact request')
+    expect(chatCalls()).toHaveLength(1)
+    expect(container.textContent).toContain('explicitly retry this same turn')
+    expect(container.textContent).not.toContain('private failure detail')
+    await click('Retry same turn')
+    const calls = chatCalls()
+    expect(calls).toHaveLength(2)
+    expect(new Headers(calls[0][1].headers).get('Idempotency-Key')).toBe(new Headers(calls[1][1].headers).get('Idempotency-Key'))
+    expect(calls[0][1].body).toBe(calls[1][1].body)
+    expect(container.querySelectorAll('.message--user')).toHaveLength(1)
+    expect(container.querySelectorAll('.message--assistant')).toHaveLength(1)
+  })
+
+  it('blocks mode, New chat, and identity changes while pending and keeps delayed results with their Live identity', async () => {
+    let finishFirstRequest: ((response: Response) => void) | undefined
+    let chatCount = 0
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/eval/token')) {
+        return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
+      }
+      chatCount += 1
+      if (chatCount === 1) return new Promise<Response>((resolve) => { finishFirstRequest = resolve })
+      return new Response(JSON.stringify(liveResponse), { status: 200 })
+    })
+    await mount()
+    await chooseMode('Live')
+    await createIdentity()
+    await act(async () => {
+      fillMessage('first')
+      container.querySelector('form')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      fillMessage('second')
+      container.querySelector('form')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      await settle()
+    })
+    expect(chatCalls()).toHaveLength(1)
+    expect(container.querySelector('textarea')?.disabled).toBe(true)
+    expect(button('Demo')?.disabled).toBe(true)
+    expect(button('Live')?.disabled).toBe(true)
+    expect(container.querySelector('.new-chat-button')?.hasAttribute('disabled')).toBe(true)
+    expect(container.querySelector('.topbar__new-chat')?.hasAttribute('disabled')).toBe(true)
+    expect(Array.from(container.querySelectorAll('.dev-auth__actions button')).some((item) => item.textContent?.includes('Create another') && (item as HTMLButtonElement).disabled)).toBe(true)
+    expect(container.querySelector('.loading-row[role="status"]')?.getAttribute('aria-label')).toBe('Waiting for the live chat service')
+    await act(async () => { finishFirstRequest?.(new Response(JSON.stringify(liveResponse), { status: 200 })); await settle() })
+    expect(container.querySelectorAll('.message--user')).toHaveLength(1)
+    expect(container.querySelectorAll('.message--assistant')).toHaveLength(1)
+    expect(container.textContent).toContain('first')
+    expect(container.textContent).not.toContain('second')
+
+    await chooseMode('Demo')
+    expect(container.textContent).not.toContain('first')
+    await chooseMode('Live')
+    expect(container.textContent).toContain('first')
+    await submit('follow-up after delayed response')
+    const calls = chatCalls()
+    expect(calls).toHaveLength(2)
+    expect(new Headers(calls[1][1].headers).get('Authorization')).toBe('Bearer temporary-dev-token')
+    expect(calls[1][1].body).toBe(JSON.stringify({ message: 'follow-up after delayed response', session_id: SESSION }))
+  })
+
+  it('keeps Demo and Live histories isolated and New chat clears only the selected in-memory history', async () => {
+    vi.useFakeTimers()
+    await mount()
+    await submit('demo-only prompt')
+    await act(async () => { vi.advanceTimersByTime(700) })
+    expect(container.textContent).toContain('demo-only prompt')
+    await chooseMode('Live')
+    await createIdentity()
+    await submit('live-only prompt')
+    expect(container.textContent).toContain('live-only prompt')
+    expect(container.textContent).not.toContain('demo-only prompt')
+    await chooseMode('Demo')
+    expect(container.textContent).toContain('demo-only prompt')
+    expect(container.textContent).not.toContain('live-only prompt')
+    await chooseMode('Live')
+    expect(container.textContent).toContain('live-only prompt')
+    await act(async () => { container.querySelector('.new-chat-button')?.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    expect(container.textContent).not.toContain('live-only prompt')
+    await submit('fresh live conversation')
+    const calls = chatCalls()
+    expect(calls).toHaveLength(2)
+    expect(calls[1][1].body).toBe(JSON.stringify({ message: 'fresh live conversation' }))
+    await chooseMode('Demo')
+    expect(container.textContent).toContain('demo-only prompt')
+  })
+
+  it('clears the previous Live session when an evaluation identity is replaced', async () => {
+    let tokenNumber = 0
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/eval/token')) {
+        tokenNumber += 1
+        return new Response(JSON.stringify({ access_token: `token-${tokenNumber}`, token_type: 'bearer', expires_in: 1800 }), { status: 200 })
+      }
+      return new Response(JSON.stringify(liveResponse), { status: 200 })
+    })
+    await mount()
+    await chooseMode('Live')
+    await createIdentity()
+    await submit('first identity turn')
+    expect(container.textContent).toContain('first identity turn')
+    await click('Create another dev identity')
+    expect(container.textContent).not.toContain('first identity turn')
+    await submit('new identity turn')
+    const calls = chatCalls()
+    expect(calls).toHaveLength(2)
+    expect(new Headers(calls[1][1].headers).get('Authorization')).toBe('Bearer token-2')
+    expect(calls[1][1].body).toBe(JSON.stringify({ message: 'new identity turn' }))
+  })
+
+  it.each([
+    [401, 'Development access expired or was rejected.'],
+    [404, 'conversation session is unavailable'],
+    [409, 'in progress or unresolved'],
+    [422, 'live chat request was invalid'],
+    [503, 'temporarily unavailable'],
+  ])('handles HTTP %s without treating it as success or leaking server details', async (status, safeText) => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/eval/token')) {
+        return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ detail: 'backend secret and raw traceback' }), { status })
+    })
+    await mount()
+    await chooseMode('Live')
+    await createIdentity()
+    await submit('test failure')
+    expect(container.textContent?.toLowerCase()).toContain(String(safeText).toLowerCase())
+    expect(container.textContent).not.toContain('backend secret')
+    expect(container.textContent).not.toContain('raw traceback')
+    expect(container.querySelectorAll('.message--assistant')).toHaveLength(0)
+    expect(container.querySelector('[role="alert"]')).not.toBeNull()
+    expect(chatCalls()).toHaveLength(1)
+    expect(Boolean(button('Retry same turn'))).toBe(status === 503)
+    if (status === 401) {
+      await act(async () => { container.querySelector('.new-chat-button')?.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+      expect(container.querySelector('textarea')?.disabled).toBe(true)
+      expect(container.textContent).toContain('Create a new temporary development identity')
+      await click('Create another dev identity')
+      expect(container.querySelector('textarea')?.disabled).toBe(false)
+    }
+  })
+
+  it('does not persist the development token or session state in browser storage', async () => {
+    const secret = 'evaluation-token-memory-only'
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/eval/token')) {
+        return new Response(JSON.stringify({ access_token: secret, token_type: 'bearer', expires_in: 1800 }), { status: 200 })
+      }
+      return new Response(JSON.stringify(liveResponse), { status: 200 })
+    })
+    await mount()
+    await chooseMode('Live')
+    await createIdentity()
+    await submit('private turn text')
+    expect(localStorage.length).toBe(0)
+    expect(sessionStorage.length).toBe(0)
+    expect(document.cookie).toBe('')
+    expect(container.textContent).not.toContain(secret)
+  })
+})

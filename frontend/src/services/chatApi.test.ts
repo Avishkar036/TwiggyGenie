@@ -48,14 +48,24 @@ describe('chat API boundary', () => {
     expect(() => validateChatResponse({ ...response, user_id: 'private' })).toThrowError(ChatApiError)
   })
 
-  it('uses generic safe errors for network, HTTP, malformed response, and key failures', async () => {
+  it('uses safe status-specific errors without automatic retries', async () => {
+    let networkCalls = 0
+    let networkKeys = 0
     const network = createChatApiClient({
       baseUrl: 'http://localhost:8000',
-      fetchImpl: async () => { throw new Error('sensitive upstream token detail') },
-      createKey: () => KEY,
+      fetchImpl: async () => { networkCalls += 1; throw new Error('sensitive upstream token detail') },
+      createKey: () => { networkKeys += 1; return KEY },
     })
-    await expect(network.send('private-token', { message: 'hello' })).rejects.toThrow('could not reach the API')
-    await expect(network.send('private-token', { message: 'hello' })).rejects.not.toThrow('private-token')
+    const networkTurn = network.createTurn({ message: 'hello' })
+    let networkFailure: unknown
+    try { await network.sendTurn('private-token', networkTurn) } catch (error) { networkFailure = error }
+    expect(networkFailure).toBeInstanceOf(ChatApiError)
+    expect((networkFailure as ChatApiError).code).toBe('network')
+    expect((networkFailure as ChatApiError).canRetrySameTurn).toBe(true)
+    expect((networkFailure as Error).message).toContain('could not reach the API')
+    expect((networkFailure as Error).message).not.toContain('private-token')
+    expect(networkCalls).toBe(1)
+    expect(networkKeys).toBe(1)
 
     for (const status of [401, 404, 409, 422, 503]) {
       let callCount = 0
@@ -72,7 +82,9 @@ describe('chat API boundary', () => {
         failure = error
       }
       expect(failure).toBeInstanceOf(ChatApiError)
-      expect((failure as Error).message).toBe('The chat request could not be completed.')
+      const expected = status === 401 ? 'unauthorized' : status === 404 ? 'not_found' : status === 409 ? 'conflict' : status === 422 ? 'unprocessable' : 'service_unavailable'
+      expect((failure as ChatApiError).code).toBe(expected)
+      expect((failure as ChatApiError).canRetrySameTurn).toBe(status === 503)
       expect((failure as Error).message).not.toContain('private-token')
       expect((failure as Error).message).not.toContain('private server detail')
       expect(callCount).toBe(1)
@@ -84,5 +96,27 @@ describe('chat API boundary', () => {
     const badKey = createChatApiClient({ baseUrl: 'http://localhost:8000', fetchImpl: badKeyFetch, createKey: () => 'bad' })
     await expect(badKey.send('private-token', { message: 'hello' })).rejects.toThrow(ChatApiError)
     expect(badKeyFetch).not.toHaveBeenCalled()
+  })
+
+  it('creates immutable one-key turns and can resend the exact same payload explicitly', async () => {
+    const calls: RequestInit[] = []
+    const client = createChatApiClient({
+      baseUrl: 'http://localhost:8000',
+      createKey: () => KEY,
+      fetchImpl: async (_input, init) => {
+        calls.push(init ?? {})
+        return new Response(JSON.stringify(response), { status: 200 })
+      },
+    })
+    const turn = client.createTurn({ message: 'same words', session_id: SESSION })
+    expect(Object.isFrozen(turn)).toBe(true)
+    expect(Object.isFrozen(turn.request)).toBe(true)
+    await client.sendTurn('token', turn)
+    await client.sendTurn('token', turn)
+    expect(calls).toHaveLength(2)
+    for (const call of calls) {
+      expect(new Headers(call.headers).get('Idempotency-Key')).toBe(KEY)
+      expect(call.body).toBe(JSON.stringify({ message: 'same words', session_id: SESSION }))
+    }
   })
 })

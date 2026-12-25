@@ -11,13 +11,20 @@ export interface ChatResponse {
   missing_required_information: string[]
 }
 
-export type ChatApiErrorCode = 'configuration' | 'invalid_request' | 'network' | 'http' | 'invalid_response'
+export type ChatApiErrorCode =
+  | 'configuration' | 'invalid_request' | 'network' | 'unauthorized' | 'not_found'
+  | 'conflict' | 'unprocessable' | 'service_unavailable' | 'http' | 'invalid_response'
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const API_MESSAGES: Record<ChatApiErrorCode, string> = {
   configuration: 'The API address is not configured correctly.',
   invalid_request: 'The chat request is invalid.',
   network: 'Twiggy Genie could not reach the API. Try again later.',
+  unauthorized: 'Development access expired or was rejected.',
+  not_found: 'The conversation session is unavailable.',
+  conflict: 'This turn conflicts with a request that is in progress or unresolved.',
+  unprocessable: 'The chat request is invalid.',
+  service_unavailable: 'The chat service is temporarily unavailable.',
   http: 'The chat request could not be completed.',
   invalid_response: 'The API returned an unexpected response.',
 }
@@ -29,6 +36,10 @@ export class ChatApiError extends Error {
     super(API_MESSAGES[code])
     this.name = 'ChatApiError'
     this.code = code
+  }
+
+  get canRetrySameTurn(): boolean {
+    return this.code === 'network' || this.code === 'service_unavailable'
   }
 }
 
@@ -81,22 +92,36 @@ export interface ChatApiClientOptions {
   createKey?: () => string
 }
 
-/** API-only boundary for a future explicit live-chat mode. The demo composer does not call it. */
+export interface PendingChatTurn {
+  readonly idempotencyKey: string
+  readonly request: Readonly<ChatRequest>
+}
+
+/** Typed API boundary used only by the explicit Live mode. */
 export function createChatApiClient({ baseUrl, fetchImpl = fetch, createKey = () => crypto.randomUUID() }: ChatApiClientOptions) {
-  return {
-    async send(token: string, request: ChatRequest): Promise<ChatResponse> {
-      validateChatRequest(request)
-      if (typeof token !== 'string' || token.trim().length === 0) throw new ChatApiError('invalid_request')
-      let idempotencyKey: string
-      try {
-        idempotencyKey = createKey()
-      } catch {
+  const createTurn = (request: ChatRequest): PendingChatTurn => {
+    validateChatRequest(request)
+    let idempotencyKey: string
+    try {
+      idempotencyKey = createKey()
+    } catch {
+      throw new ChatApiError('invalid_request')
+    }
+    if (!UUID_PATTERN.test(idempotencyKey)) throw new ChatApiError('invalid_request')
+    const body: ChatRequest = request.session_id === undefined
+      ? { message: request.message }
+      : { message: request.message, session_id: request.session_id }
+    return Object.freeze({ idempotencyKey, request: Object.freeze(body) })
+  }
+
+  const sendTurn = async (token: string, turn: PendingChatTurn): Promise<ChatResponse> => {
+      validateChatRequest(turn.request)
+      if (typeof token !== 'string' || token.trim().length === 0 || !UUID_PATTERN.test(turn.idempotencyKey)) {
         throw new ChatApiError('invalid_request')
       }
-      if (!UUID_PATTERN.test(idempotencyKey)) throw new ChatApiError('invalid_request')
-      const body: ChatRequest = request.session_id === undefined
-        ? { message: request.message }
-        : { message: request.message, session_id: request.session_id }
+      const body: ChatRequest = turn.request.session_id === undefined
+        ? { message: turn.request.message }
+        : { message: turn.request.message, session_id: turn.request.session_id }
 
       let response: Response
       try {
@@ -106,20 +131,34 @@ export function createChatApiClient({ baseUrl, fetchImpl = fetch, createKey = ()
           headers: {
             Authorization: `Bearer ${token}`,
             'Content-Type': 'application/json',
-            'Idempotency-Key': idempotencyKey,
+            'Idempotency-Key': turn.idempotencyKey,
           },
           body: JSON.stringify(body),
         })
       } catch {
         throw new ChatApiError('network')
       }
-      if (!response.ok) throw new ChatApiError('http')
+      if (!response.ok) {
+        const code: ChatApiErrorCode = response.status === 401 ? 'unauthorized'
+          : response.status === 404 ? 'not_found'
+            : response.status === 409 ? 'conflict'
+              : response.status === 422 ? 'unprocessable'
+                : response.status === 503 ? 'service_unavailable' : 'http'
+        throw new ChatApiError(code)
+      }
       try {
         return validateChatResponse(await response.json())
       } catch (error) {
         if (error instanceof ChatApiError) throw error
         throw new ChatApiError('invalid_response')
       }
+  }
+
+  return {
+    createTurn,
+    async send(token: string, request: ChatRequest): Promise<ChatResponse> {
+      return sendTurn(token, createTurn(request))
     },
+    sendTurn,
   }
 }

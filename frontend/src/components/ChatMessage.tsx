@@ -11,7 +11,7 @@ export function ChatMessage({ message }: ChatMessageProps) {
     <article className={`message message--${message.role}`} aria-label={isAssistant ? 'Assistant message' : 'Your message'}>
       {isAssistant && <div className="assistant-avatar" aria-hidden="true">t.</div>}
       <div className="message__content">
-        {isAssistant && <span className="message__author">Twiggy <span>· DEMO</span></span>}
+        {isAssistant && <span className="message__author">Twiggy <span>· {message.source === 'live' ? 'LIVE' : 'DEMO'}</span></span>}
         <p>{message.content}</p>
       </div>
     </article>

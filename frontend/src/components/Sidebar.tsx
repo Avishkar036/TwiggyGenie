@@ -40,7 +40,7 @@ export function Sidebar({ onNewChat, disabled }: SidebarProps) {
 
       <div className="sidebar__footer">
         <span className="status-dot" aria-hidden="true" />
-        Frontend demo <span className="sidebar__footer-tag">PHASE 6A.1</span>
+        Twiggy Genie <span className="sidebar__footer-tag">PHASE 6B.2</span>
       </div>
     </aside>
   )

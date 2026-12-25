@@ -264,17 +264,33 @@ to set the non-secret `VITE_API_BASE_URL` (normally `http://localhost:8000`). Se
 backend process environment. CORS permits only explicitly configured origins and
 does not replace JWT authorization.
 
-The current chat composer remains a deterministic demo: it does not call the
-backend, search live restaurants, or place an order. A separate typed API client
-defines the future request contract but is not wired into the composer. The
-explicit Dev access control calls `POST /api/eval/token` only after a user click.
-That development endpoint creates a new evaluation user record plus an expiring
-JWT; it is not production login, and the evaluation user is not automatically
-deleted. The returned JWT is kept only in React component memory, never displayed,
-logged, or stored in browser storage. Refresh or clear removes it; failures do
-not automatically request another one. No live API mode switching occurs yet.
+The frontend defaults to deterministic Demo mode. The explicit Demo/Live
+selector keeps the two in-memory histories separate. Live mode uses the typed
+`POST /api/agent/chat` client only after the user explicitly creates a temporary
+evaluation identity through Dev access. The evaluation endpoint creates a new
+backend user record and returns an expiring JWT; it is not production login and
+does not automatically delete that user record. The JWT and current Live
+session ID remain in React memory, never browser storage, cookies, URLs, logs,
+or message content. Replacing the identity clears the Live history, session ID,
+and pending retry data.
+
+Each new logical Live turn receives one UUID `Idempotency-Key` and sends only
+the exact supported body (`message`, plus `session_id` for a follow-up). The UI
+does not automatically retry. Network and 503 errors allow an explicit same-key
+retry using the original body; 409 and other failures do not re-execute. A
+completed replay is rendered once. Refresh loses all in-memory session and retry
+state, so the browser cannot resume a prior session. New chat clears only the
+visible in-memory conversation and does not delete the server-side session.
+Live mode does not claim that failed or uncertain requests had no effects.
+A 401 blocks further Live sends until the user explicitly creates a new
+temporary evaluation identity.
+
+The current conversational API remains limited to restaurant search, menu
+retrieval, cart operations, and preview. `place_order`, `cancel_order`, and
+`track_order` are excluded from the chat executable allowlist; operator
+reconciliation is not exposed. Live mode does not enable those capabilities.
 
 The chat graph's current executable tool allowlist is explicitly limited to
 `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, and `preview_order`.
-`place_order`, `cancel_order`, and `track_order` are excluded from the current
-chat executable allowlist. The frontend demo does not invoke any of these tools.
+`place_order`, `cancel_order`, and `track_order` remain excluded from the current
+chat executable allowlist, including when the frontend is in Live mode.

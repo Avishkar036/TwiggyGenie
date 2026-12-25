@@ -1,4 +1,4 @@
-import type { SuggestedPrompt } from '../types/chat'
+import type { ChatMode, SuggestedPrompt } from '../types/chat'
 
 const SUGGESTIONS: SuggestedPrompt[] = [
   {
@@ -22,6 +22,7 @@ const SUGGESTIONS: SuggestedPrompt[] = [
 ]
 
 interface WelcomeScreenProps {
+  mode: ChatMode
   onPromptSelect: (prompt: string) => void
 }
 
@@ -35,7 +36,7 @@ function SuggestionIcon({ kind }: { kind: SuggestedPrompt['icon'] }) {
   return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 1.9 6.1L20 10l-6.1 1.9L12 18l-1.9-6.1L4 10l6.1-1.9L12 2Z" /><path d="m19 15 .8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15Z" /></svg>
 }
 
-export function WelcomeScreen({ onPromptSelect }: WelcomeScreenProps) {
+export function WelcomeScreen({ mode, onPromptSelect }: WelcomeScreenProps) {
   return (
     <div className="welcome-screen">
       <div className="welcome-art" aria-hidden="true">
@@ -74,7 +75,11 @@ export function WelcomeScreen({ onPromptSelect }: WelcomeScreenProps) {
         ))}
       </div>
 
-      <p className="welcome-disclaimer">These replies are scripted demo behavior. No live restaurant or menu data is connected.</p>
+      <p className="welcome-disclaimer">
+        {mode === 'demo'
+          ? 'Demo mode uses scripted responses. It does not search live restaurants or place orders.'
+          : 'Live mode connects to the authenticated backend. Restaurant data may be unavailable, and this chat does not place orders.'}
+      </p>
     </div>
   )
 }

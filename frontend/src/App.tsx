@@ -1,85 +1,221 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChatComposer } from './components/ChatComposer'
 import { ChatMessage } from './components/ChatMessage'
+import { ChatModeSelector } from './components/ChatModeSelector'
 import { Header } from './components/Header'
 import { Sidebar } from './components/Sidebar'
 import { WelcomeScreen } from './components/WelcomeScreen'
+import { createChatApiClient, ChatApiError, type PendingChatTurn } from './services/chatApi'
 import { createDemoReply } from './services/demoReply'
-import type { ChatEntry } from './types/chat'
+import type { ChatEntry, ChatMode } from './types/chat'
+import type { ChatResponse } from './services/chatApi'
+import type { DevelopmentIdentity } from './components/DevelopmentAuthPanel'
 import './App.css'
 
 const DEMO_DELAY_MS = 650
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000'
+
+function liveErrorMessage(error: unknown): string {
+  if (!(error instanceof ChatApiError)) return 'The live chat request failed. No successful response was received.'
+  switch (error.code) {
+    case 'unauthorized':
+      return 'Development access expired or was rejected. Create a new temporary identity from Dev access.'
+    case 'not_found':
+      return 'This conversation session is unavailable and was not recreated. Start a new chat only if you want a separate session.'
+    case 'conflict':
+      return 'This turn conflicts with a request that may be in progress or unresolved. It was not automatically retried.'
+    case 'unprocessable':
+      return 'The live chat request was invalid. The server did not provide details here.'
+    case 'service_unavailable':
+      return 'The service is temporarily unavailable. You may explicitly retry this same turn.'
+    case 'network':
+      return 'The network request did not complete. You may explicitly retry this same turn.'
+    default:
+      return error.message
+  }
+}
+
+function appendAssistantOnce(messages: ChatEntry[], turnKey: string, response: ChatResponse): ChatEntry[] {
+  if (messages.some((message) => message.role === 'assistant' && message.turnKey === turnKey)) return messages
+  let content = response.assistant_message
+  const clarification = response.pending_clarification_question?.trim()
+  if (clarification && !content.includes(clarification)) content = `${content}\n\n${clarification}`
+  return [...messages, { id: crypto.randomUUID(), role: 'assistant', content, turnKey, source: 'live' }]
+}
 
 function App() {
-  const [messages, setMessages] = useState<ChatEntry[]>([])
-  const [isLoading, setIsLoading] = useState(false)
-  const [hasStarted, setHasStarted] = useState(false)
+  const [mode, setMode] = useState<ChatMode>('demo')
+  const [demoMessages, setDemoMessages] = useState<ChatEntry[]>([])
+  const [liveMessages, setLiveMessages] = useState<ChatEntry[]>([])
+  const [liveIdentity, setLiveIdentity] = useState<DevelopmentIdentity | null>(null)
+  const [liveSessionId, setLiveSessionId] = useState<string | null>(null)
+  const [demoLoading, setDemoLoading] = useState(false)
+  const [liveLoading, setLiveLoading] = useState(false)
+  const [liveError, setLiveError] = useState('')
+  const [requiresNewIdentity, setRequiresNewIdentity] = useState(false)
+  const [retryTurn, setRetryTurn] = useState<PendingChatTurn | null>(null)
+  const [retryAllowed, setRetryAllowed] = useState(false)
   const listEndRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const sendingRef = useRef(false)
+  const wasLoadingRef = useRef(false)
+  const completedTurnKeys = useRef(new Set<string>())
+  const chatApi = useMemo(() => createChatApiClient({ baseUrl: API_BASE_URL }), [])
+
+  const isLoading = demoLoading || liveLoading
+  const isIdentityValid = liveIdentity !== null
+  const messages = mode === 'demo' ? demoMessages : liveMessages
 
   useEffect(() => {
     listEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
-  }, [messages, isLoading])
+  }, [messages, isLoading, liveError])
+
+  useEffect(() => {
+    if (wasLoadingRef.current && !isLoading) textareaRef.current?.focus()
+    wasLoadingRef.current = isLoading
+  }, [isLoading])
+
+  const changeIdentity = useCallback((identity: DevelopmentIdentity | null) => {
+    setLiveIdentity(identity)
+    setLiveMessages([])
+    setLiveSessionId(null)
+    setRetryTurn(null)
+    setRetryAllowed(false)
+    setRequiresNewIdentity(false)
+    completedTurnKeys.current.clear()
+    setLiveError(identity ? '' : 'Live mode needs an active development identity. Create one from Dev access.')
+  }, [])
+
+  useEffect(() => {
+    if (!liveIdentity || isLoading) return
+    const timeout = window.setTimeout(() => changeIdentity(null), Math.max(0, liveIdentity.expiresAt - Date.now()))
+    return () => window.clearTimeout(timeout)
+  }, [changeIdentity, isLoading, liveIdentity])
+
+  const runLiveTurn = useCallback(async (turn: PendingChatTurn, token: string) => {
+    if (sendingRef.current) return
+    sendingRef.current = true
+    setLiveLoading(true)
+    setLiveError('')
+    setRetryAllowed(false)
+    try {
+      const result = await chatApi.sendTurn(token, turn)
+      setLiveSessionId(result.session_id)
+      if (!completedTurnKeys.current.has(turn.idempotencyKey)) {
+        completedTurnKeys.current.add(turn.idempotencyKey)
+        setLiveMessages((current) => appendAssistantOnce(current, turn.idempotencyKey, result))
+      }
+      setRetryTurn(null)
+    } catch (error) {
+      setRetryTurn(turn)
+      setRetryAllowed(error instanceof ChatApiError && error.canRetrySameTurn)
+      setRequiresNewIdentity(error instanceof ChatApiError && error.code === 'unauthorized')
+      setLiveError(liveErrorMessage(error))
+    } finally {
+      sendingRef.current = false
+      setLiveLoading(false)
+    }
+  }, [chatApi])
 
   const sendMessage = useCallback((rawMessage: string) => {
     const message = rawMessage.trim()
-    if (!message || isLoading) return
+    if (!message || sendingRef.current) return
 
-    setHasStarted(true)
-    setMessages((current) => [
-      ...current,
-      { id: crypto.randomUUID(), role: 'user', content: message },
-    ])
-    setIsLoading(true)
+    if (mode === 'demo') {
+      sendingRef.current = true
+      setDemoMessages((current) => [...current, { id: crypto.randomUUID(), role: 'user', content: message }])
+      setDemoLoading(true)
+      window.setTimeout(() => {
+        setDemoMessages((current) => [...current, { id: crypto.randomUUID(), role: 'assistant', content: createDemoReply(message), source: 'demo' }])
+        setDemoLoading(false)
+        sendingRef.current = false
+      }, DEMO_DELAY_MS)
+      return
+    }
 
-    window.setTimeout(() => {
-      setMessages((current) => [
-        ...current,
-        { id: crypto.randomUUID(), role: 'assistant', content: createDemoReply(message) },
-      ])
-      setIsLoading(false)
-      textareaRef.current?.focus()
-    }, DEMO_DELAY_MS)
-  }, [isLoading])
+    if (!liveIdentity || liveIdentity.expiresAt <= Date.now()) {
+      setLiveError('Development access is missing or expired. Create a new temporary identity from Dev access.')
+      return
+    }
+
+    const request = liveSessionId ? { message, session_id: liveSessionId } : { message }
+    let turn: PendingChatTurn
+    try {
+      turn = chatApi.createTurn(request)
+    } catch (error) {
+      setLiveError(liveErrorMessage(error))
+      return
+    }
+    setLiveMessages((current) => [...current, { id: crypto.randomUUID(), role: 'user', content: message, turnKey: turn.idempotencyKey }])
+    setRetryTurn(turn)
+    void runLiveTurn(turn, liveIdentity.token)
+  }, [chatApi, liveIdentity, liveSessionId, mode, runLiveTurn])
 
   const startNewChat = () => {
-    if (isLoading) return
-    setMessages([])
-    setHasStarted(false)
+    if (sendingRef.current) return
+    if (mode === 'demo') {
+      setDemoMessages([])
+    } else {
+      setLiveMessages([])
+      setLiveSessionId(null)
+      setRetryTurn(null)
+      setRetryAllowed(false)
+      setLiveError(requiresNewIdentity ? 'Create a new temporary development identity before sending again.' : '')
+      completedTurnKeys.current.clear()
+    }
     textareaRef.current?.focus()
   }
+
+  const retrySameTurn = () => {
+    if (sendingRef.current || !retryAllowed || !retryTurn || !liveIdentity || liveIdentity.expiresAt <= Date.now() || mode !== 'live') return
+    void runLiveTurn(retryTurn, liveIdentity.token)
+  }
+
+  const selectMode = (nextMode: ChatMode) => {
+    if (sendingRef.current) return
+    setMode(nextMode)
+    if (nextMode === 'live' && !isIdentityValid) {
+      setLiveError('Create a temporary development identity from Dev access before sending in Live mode.')
+    } else if (nextMode === 'live' && retryTurn) {
+      // A failed turn remains blocked until the same-turn retry or a deliberate New chat.
+      setLiveError(liveError || 'Resolve the previous live turn before continuing.')
+    }
+  }
+
+  const inputDisabled = isLoading || (mode === 'live' && (!isIdentityValid || retryTurn !== null || requiresNewIdentity))
 
   return (
     <div className="app-shell">
       <Sidebar onNewChat={startNewChat} disabled={isLoading} />
 
       <main className="workspace" id="main" tabIndex={-1}>
-        <Header onNewChat={startNewChat} disabled={isLoading} />
+        <Header onNewChat={startNewChat} disabled={isLoading} identity={liveIdentity} onIdentityChange={changeIdentity} />
 
-        <section className="chat-page" aria-label="Twiggy Genie chat demo">
+        <section className="chat-page" aria-label="Twiggy Genie chat">
           <div className="chat-heading">
             <div>
               <p className="eyebrow">YOUR FOOD COMPANION</p>
               <h1>What sounds good today?</h1>
-              <p className="chat-heading__copy">
-                Tell Twiggy what you’re craving and we’ll figure out the next step together.
-              </p>
+              <p className="chat-heading__copy">Tell Twiggy what you’re craving and we’ll figure out the next step together.</p>
             </div>
-            <span className="demo-badge"><span aria-hidden="true" /> Demo mode</span>
+            <div className="chat-heading__tools">
+              <span className="demo-badge"><span aria-hidden="true" /> {mode === 'demo' ? 'Demo mode' : 'Live API mode'}</span>
+              <ChatModeSelector mode={mode} disabled={isLoading} onChange={selectMode} />
+            </div>
           </div>
 
-          <div className={`chat-card${hasStarted ? ' chat-card--active' : ''}`}>
+          <div className={`chat-card${messages.length ? ' chat-card--active' : ''}`}>
             <div className="message-history" role="log" aria-live="polite" aria-relevant="additions text">
-              {!hasStarted ? (
-                <WelcomeScreen onPromptSelect={sendMessage} />
+              {!messages.length ? (
+                <WelcomeScreen mode={mode} onPromptSelect={sendMessage} />
               ) : (
                 <div className="message-list">
                   {messages.map((message) => <ChatMessage key={message.id} message={message} />)}
                   {isLoading && (
-                    <div className="loading-row" role="status" aria-label="Twiggy is preparing a demo response">
+                    <div className="loading-row" role="status" aria-label={mode === 'live' ? 'Waiting for the live chat service' : 'Twiggy is preparing a demo response'}>
                       <div className="assistant-avatar" aria-hidden="true">t.</div>
                       <div className="loading-bubble">
-                        <span className="loading-bubble__label">Demo response incoming</span>
+                        <span className="loading-bubble__label">{mode === 'live' ? 'Waiting for the API' : 'Demo response incoming'}</span>
                         <span className="typing-dots" aria-hidden="true"><i /><i /><i /></span>
                       </div>
                     </div>
@@ -89,14 +225,29 @@ function App() {
               )}
             </div>
 
+            {mode === 'live' && liveError && (
+              <div className="live-error" role="alert" aria-live="assertive">
+                <p>{liveError}</p>
+                {retryAllowed && retryTurn && isIdentityValid && (
+                  <button type="button" onClick={retrySameTurn} disabled={isLoading}>Retry same turn</button>
+                )}
+              </div>
+            )}
+
             <div className="composer-wrap">
-              <ChatComposer
-                disabled={isLoading}
-                onSend={sendMessage}
-                textareaRef={textareaRef}
-              />
+              <ChatComposer disabled={inputDisabled} onSend={sendMessage} textareaRef={textareaRef} />
               <p className="composer-note">
-                <span aria-hidden="true">✦</span> Demo only — no live restaurants or orders are connected.
+                {mode === 'demo' ? (
+                  <><span aria-hidden="true">✦</span> Demo only — no live restaurants or orders are connected.</>
+                ) : !isIdentityValid ? (
+                  'Create a temporary identity in Dev access to send a live turn.'
+                ) : requiresNewIdentity ? (
+                  'Create a new temporary development identity before sending again.'
+                ) : retryTurn ? (
+                  'Resolve the previous turn with its same-key retry or start a new chat.'
+                ) : (
+                  'Live mode uses the authenticated chat API. Placement, cancellation, and tracking are unavailable.'
+                )}
               </p>
             </div>
           </div>

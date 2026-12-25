@@ -53,6 +53,11 @@
 
 .chat-page { display: flex; width: min(980px, calc(100% - 64px)); min-height: 0; flex: 1; flex-direction: column; align-self: center; padding: 31px 0 22px; }
 .chat-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; padding: 0 3px 18px; }
+.chat-heading__tools { display: grid; justify-items: end; gap: 8px; }
+.mode-selector { display: inline-flex; gap: 3px; padding: 3px; border: 1px solid #e8e7df; border-radius: 10px; background: #f8f8f4; }
+.mode-selector button { min-width: 58px; min-height: 29px; padding: 0 10px; border: 0; border-radius: 7px; color: #697166; background: transparent; font: inherit; font-size: 9px; font-weight: 700; cursor: pointer; }
+.mode-selector button[aria-pressed="true"] { color: #355f40; background: #fff; box-shadow: 0 1px 4px rgb(40 53 38 / 10%); }
+.mode-selector button:disabled { cursor: progress; opacity: .65; }
 .eyebrow { margin: 0 0 7px; color: #7d8a77; font-size: 9px; font-weight: 750; letter-spacing: 1.35px; }
 .chat-heading h1 { margin: 0; color: #252c26; font-size: clamp(23px, 2.7vw, 31px); font-weight: 680; letter-spacing: -1.25px; line-height: 1.16; }
 .chat-heading__copy { margin: 8px 0 0; color: #777d74; font-size: 12px; }
@@ -126,6 +131,10 @@
 .send-button svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.6; }
 .composer-note { margin: 9px 0 0; color: #a3a59e; font-size: 8px; text-align: center; }
 .composer-note span { color: #c3955b; }
+.live-error { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px clamp(14px, 3.2vw, 31px); border-top: 1px solid #f1d9d4; color: #853f35; background: #fff8f6; }
+.live-error p { margin: 0; font-size: 10px; line-height: 1.5; }
+.live-error button { flex: none; min-height: 31px; padding: 0 10px; border: 1px solid #dcbab3; border-radius: 8px; color: #783c34; background: white; font: inherit; font-size: 9px; font-weight: 700; cursor: pointer; }
+.live-error button:disabled { cursor: progress; opacity: .6; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; clip-path: inset(50%); border: 0; }
 
 @media (min-width: 1500px) { .chat-page { width: min(1040px, calc(100% - 90px)); padding-top: 42px; padding-bottom: 32px; } .chat-card { min-height: 550px; } }
@@ -144,10 +153,12 @@
   .topbar__new-chat { display: inline-flex; }
   .chat-page { width: calc(100% - 20px); min-height: 0; padding: 20px 0 10px; }
   .chat-heading { align-items: flex-start; padding: 0 3px 14px; }
+  .chat-heading__tools { gap: 6px; }
   .eyebrow { font-size: 8px; }
   .chat-heading h1 { font-size: 23px; }
   .chat-heading__copy { max-width: 260px; font-size: 10px; line-height: 1.5; }
-  .demo-badge { margin-top: 18px; padding: 6px 8px; font-size: 8px; }
+  .demo-badge { margin-top: 1px; padding: 6px 8px; font-size: 8px; }
+  .mode-selector button { min-width: 49px; min-height: 27px; padding: 0 7px; font-size: 8px; }
   .chat-card { min-height: 0; flex: 1; border-radius: 16px; }
   .welcome-screen { justify-content: flex-start; padding: 24px 13px 22px; }
   .welcome-art { transform: scale(0.86); transform-origin: center bottom; margin-bottom: -10px; }
@@ -170,6 +181,8 @@
   .composer kbd { font-size: 7px; }
   .send-button { min-width: 65px; min-height: 30px; font-size: 9px; }
   .composer-note { font-size: 7px; }
+  .live-error { align-items: flex-start; padding: 9px; }
+  .live-error p { font-size: 9px; }
 }
 @media (max-width: 360px) { .chat-heading h1 { font-size: 20px; } .chat-heading__copy { font-size: 9px; } .demo-badge { gap: 5px; font-size: 7px; } .composer__hint { gap: 3px; font-size: 6px; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; } }
