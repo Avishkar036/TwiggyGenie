@@ -43,7 +43,7 @@ def test_upgrade_maps_legacy_statuses_and_allows_new_lifecycle(tmp_path, monkeyp
     database_url = f"sqlite:///{database_path.as_posix()}"
     monkeypatch.setenv("DATABASE_URL", database_url)
     config.set_main_option("sqlalchemy.url", database_url)
-    command.upgrade(config, "head")
+    command.upgrade(config, "20261224_02")
 
     connection = sqlite3.connect(database_path)
     assert connection.execute("SELECT status FROM orders WHERE id = 'o1'").fetchone()[0] == "PLACED"

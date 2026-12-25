@@ -77,6 +77,18 @@ def test_progression_is_one_due_transition_per_run_and_is_repeatable() -> None:
     assert not advance_order_once(order, now=prep_complete + timedelta(days=1))
 
 
+def test_preparation_transition_uses_the_injected_clock_consistently() -> None:
+    order = _simulated_order(status="PREPARING")
+    fixed_now = datetime(2001, 1, 1, 12, 0, tzinfo=UTC)
+    order.created_at = fixed_now - timedelta(hours=1)
+    order.updated_at = fixed_now
+
+    assert not advance_order_once(order, now=fixed_now)
+    assert order.status == "PREPARING"
+    assert advance_order_once(order, now=fixed_now + timedelta(minutes=10))
+    assert order.status == "OUT_FOR_DELIVERY"
+
+
 def test_cancelled_order_never_progresses() -> None:
     order = _simulated_order(status="CANCELLED")
     original_updated_at = order.updated_at
