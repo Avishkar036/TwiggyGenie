@@ -88,6 +88,22 @@ authenticated `GET /api/restaurants` accepts optional `city`, `cuisine`,
 fields `lat`, `lng`, and `rating` are strings. The current local panel has no
 search query endpoint parameter and does not call this Commerce route.
 
+Selecting a Demo restaurant opens a separate fictional menu fixture linked by
+its local `demo-restaurant-*` ID. Demo dish names, descriptions, category
+groups, dietary indicators, and INR prices are marked as fictional. Some demo
+restaurants intentionally have an empty menu. The Live panel remains
+unavailable and does not send these local IDs to Commerce. No cart, checkout,
+or order action is offered.
+
+The verified authenticated `GET /api/restaurants/{restaurant_id}/menu` route
+returns `{ restaurant, dishes }`. Its nested `DishRead` fields are `id`,
+`restaurant_id`, `name`, `veg_type` (`veg`, `egg`, or `nonveg`),
+`jain_friendly`, `spice_level`, `allergens`, `price`, `prep_minutes`, and
+`rating`; `price` and `rating` are JSON strings because they are Decimals.
+The endpoint supports optional `veg_type`, `jain_friendly`, `max_price`,
+`max_spice_level`, `skip`, and `limit` filters. The backend schema has no dish
+description or category fields; those exist only in the local Demo fixture.
+
 ## Integration test coverage
 
 Run the React integration tests with `npm run test`. They render the actual

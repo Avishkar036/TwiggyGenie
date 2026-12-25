@@ -26,6 +26,26 @@ export interface RestaurantSearchQuery {
   limit?: number
 }
 
+/** Exact DishRead fields nested in RestaurantMenuRead from the Commerce API. */
+export interface DishRead {
+  id: string
+  restaurant_id: string
+  name: string
+  veg_type: 'veg' | 'egg' | 'nonveg'
+  jain_friendly: boolean
+  spice_level: number
+  allergens: string[]
+  price: CommerceDecimalJson
+  prep_minutes: number
+  rating: CommerceDecimalJson
+}
+
+/** Exact GET /api/restaurants/{restaurant_id}/menu response shape. */
+export interface RestaurantMenuRead {
+  restaurant: RestaurantRead
+  dishes: DishRead[]
+}
+
 /** Deliberately separate local-only fixture shape; sampleRating is not API data. */
 export interface DemoRestaurantFixture {
   id: string
@@ -33,4 +53,16 @@ export interface DemoRestaurantFixture {
   cuisine: string
   city: string
   sampleRating?: string
+}
+
+/** Fictional menu details. Description and category are not Commerce DishRead fields. */
+export interface DemoDishFixture {
+  id: string
+  demoRestaurantId: string
+  name: string
+  description: string
+  category: string
+  veg_type: DishRead['veg_type']
+  price: CommerceDecimalJson
+  dietaryTags?: readonly string[]
 }

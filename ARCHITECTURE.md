@@ -323,3 +323,21 @@ The frontend's API types mirror the current authenticated Commerce
 `rating` serialize as JSON strings. No free-text `search` parameter is defined
 by that endpoint. Connecting Live discovery will require a deliberate API
 integration and must not substitute local demo data for an unavailable result.
+
+Selecting a Demo restaurant opens an independently maintained fictional menu
+fixture keyed only by local demo restaurant IDs. Demo dish descriptions and
+categories are fixture-only fields, not claims about the Commerce API. Demo
+prices are clearly labeled fictional; Demo menus have no cart or order actions.
+Live mode continues to show the unavailable state, never maps demo IDs to
+Commerce IDs, and does not call the menu endpoint.
+
+The authenticated Commerce menu route is
+`GET /api/restaurants/{restaurant_id}/menu`. It returns
+`RestaurantMenuRead = { restaurant: RestaurantRead, dishes: DishRead[] }`.
+`DishRead` contains `id`, `restaurant_id`, `name`, `veg_type`, `jain_friendly`,
+`spice_level`, `allergens`, `price`, `prep_minutes`, and `rating`. Price and
+rating are Decimal JSON strings. Menu query filters are `veg_type`,
+`jain_friendly`, `max_price`, `max_spice_level`, `skip`, and `limit`. The
+backend does not currently provide dish description or category fields; only
+the clearly fictional Demo fixture supplies them. No Live menu integration is
+implemented in this step.
