@@ -4,8 +4,9 @@
 
 Twiggy Genie is an AI-assisted food ordering system. The React frontend will call a
 FastAPI Commerce API. The Commerce API owns the authoritative catalog, cart, pricing,
-availability, and order state. PostgreSQL is the primary database and SQLAlchemy will
-be used for database access.
+availability, and order state. PostgreSQL is the intended primary database and
+SQLAlchemy is used for database access; PostgreSQL support remains unverified until
+the migration and concurrency suites pass against a real server.
 
 A LangGraph agent will interpret user requests and coordinate narrowly scoped
 operations exposed by an MCP server built with the official MCP Python SDK. The agent
@@ -33,15 +34,18 @@ confirmation.
 
 ## Database foundation (Phase 2)
 
-The backend uses SQLAlchemy 2.x with PostgreSQL and Psycopg 3. Its URL is read from
-`DATABASE_URL`; SQLite is used for isolated tests. ORM entities are separate from
+The backend uses SQLAlchemy 2.x and reads its URL from `DATABASE_URL`; the current
+driver dependency includes Psycopg 3. SQLite is used for isolated tests. PostgreSQL
+support remains unverified until migrations and concurrency behavior pass against an
+actual PostgreSQL server. ORM entities are separate from
 Pydantic serialization schemas. Restaurant and dish primary keys preserve the source
 IDs, and the JSON importer merges by those IDs so reruns do not duplicate catalog rows.
-For a fresh local database, run `python -m backend.scripts.init_db` from the repository
-root. This explicit bootstrap creates missing tables after importing all ORM models; it
-does not run in request handling or drop existing data. Use Alembic for schema
-evolution rather than relying on `create_all()` to alter existing tables. After the
-tables exist, apply revisions with `python -m alembic upgrade head`.
+Alembic is the canonical fresh-install schema mechanism. Revision
+`20261224_00_initial_schema` creates the historical Commerce schema expected before
+the order lifecycle changes; a fresh database is installed with
+`python -m alembic upgrade head` from the repository root. The explicit
+`backend.scripts.init_db` / `create_all()` helper remains a local bootstrap utility,
+not the deployment migration procedure. Use Alembic for schema evolution.
 
 Users own carts and orders. A dietary profile is one-to-one with its user. Cart items
 retain unit-price snapshots; cart content changes increment an optimistic-lock version.
@@ -189,10 +193,14 @@ validation, but assistant text cannot be guaranteed free of arbitrary,
 unlabelled secrets or personal data. The snapshot is permitted application
 output, not a secret-detection boundary.
 
-The current Alembic history starts with order lifecycle revisions that assume the
-Commerce schema already exists. A fresh PostgreSQL database therefore needs a proper
-baseline schema migration before `alembic upgrade head` can be used as a complete
-installation path. Do not treat `create_all()` as a substitute for that migration.
+The historical baseline is revision `20261224_00`, immediately before revision 01.
+Databases already recorded at revision 08 are descendants of that baseline and should
+not rerun it when upgrading to head. The migration graph was updated to make revision
+00 the parent of revision 01; verify this compatibility with a temporary copy/fixture
+of an existing revision-08 SQLite schema. A fresh PostgreSQL migration is now
+represented in the chain, but PostgreSQL is not considered supported until the full
+migration path and database concurrency behavior pass against an actual PostgreSQL
+server. Do not use the local SQLite database as a substitute for that verification.
 
 Revision `20261225_08` introduced the durable fence schema, which Phase 5D.1 now
 integrates with the authenticated chat lifecycle. It adds

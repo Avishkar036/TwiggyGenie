@@ -1,14 +1,14 @@
 """Expand order states for tracking and cancellation.
 
 Revision ID: 20261224_01
-Revises:
+Revises: 20261224_00
 Create Date: 2026-12-24
 """
 
 from alembic import op
 
 revision = "20261224_01"
-down_revision = None
+down_revision = "20261224_00"
 branch_labels = None
 depends_on = None
 
