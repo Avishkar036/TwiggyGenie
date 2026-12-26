@@ -264,6 +264,49 @@ or enforce execution identities. Revocation therefore does not stop an already
 running worker from issuing further MCP calls or producing Commerce side effects.
 Do not treat this milestone as external execution fencing.
 
+### Internal signed execution grants
+
+Phase 5D.3B uses RS256 signed grants with issuer `twiggy-genie-execution-grants`,
+dedicated audience `twiggy-genie-execution-worker`, token version 1, a unique
+UUID `jti`, and a 120-second default lifetime configurable from 30 to 300
+seconds. The customer JWT remains HS256 under `JWT_SECRET_KEY` for the separate
+`twiggy-genie-client` audience. Customer JWTs authenticate callers; execution
+grants authorize internal workers. Their keys and audiences are not shared.
+
+The signing service reads `EXECUTION_GRANT_PRIVATE_KEY` from explicit secret
+configuration. `EXECUTION_GRANT_ACTIVE_KID` selects the only private key that
+may sign. `EXECUTION_GRANT_PUBLIC_KEYS` is a local JSON mapping of trusted key
+IDs to public PEM values; verification never follows token-provided `jku`,
+`x5u`, or remote key references. Verifier-only services configure the active
+ID and public registry without a private key, so they can verify but cannot mint.
+Key IDs use a restricted one-to-64-character ASCII format. RSA keys smaller than 2048
+bits, malformed PEM, missing key material, and a private/public mismatch fail
+closed. There is no generated or fallback key. PyJWT's cryptography extra is a
+runtime requirement for RS256.
+
+For rotation, provision the new key pair through the deployment's secret
+management, add its public key to the trusted registry, and switch the active
+kid/private key. The old public key may remain only with an explicit
+`EXECUTION_GRANT_RETIRED_AT` UTC epoch timestamp. A retired key is accepted only
+for grants issued no later than retirement and no later than retirement plus the
+maximum 300-second grant lifetime. Clock skew is zero, so the maximum overlap is
+300 seconds. The registry validator requires retirement metadata for every
+non-active key; an expired old key is rejected even if it remains configured.
+Removing the old kid rejects its grants immediately. Unknown, malformed, and
+untrusted kids or extra header parameters are rejected. Only the current active
+kid can sign new grants.
+
+Issuance checks the exact persisted fence is ACTIVE before signing and ends its
+short read transaction first. Verification validates the RS256 signature and
+all identity, scope, generation, issuer, audience, version, and time claims; it
+does not assert that the fence remains ACTIVE. A consumer must check the
+authoritative fence at each future enforcement boundary. Grants are not
+integrated with the chat route, prompts, model-visible tool arguments, frontend
+responses, or external endpoints in this milestone. MCP propagation and
+Commerce mutation-time validation remain unimplemented. Revocation cannot stop
+an already-running external worker until those boundaries enforce grants and
+recheck the fence.
+
 Later enforcement must cover every authenticated path that can trigger a local
 Commerce write: MCP calls and direct Commerce API calls to cart mutation
 (`add_to_cart`), `GET /api/cart` when it creates a missing cart, and

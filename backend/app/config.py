@@ -1,12 +1,14 @@
 """Application settings loaded from environment variables and an optional .env file."""
 
+import hmac
 import ipaddress
 import re
+import time
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from pydantic import SecretStr, ValidationError, field_validator
+from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,6 +22,11 @@ class Settings(BaseSettings):
     jwt_access_token_expire_seconds: int = 1800
     jwt_issuer: str = "twiggy-genie-api"
     jwt_audience: str = "twiggy-genie-client"
+    execution_grant_private_key: SecretStr | None = None
+    execution_grant_active_kid: str | None = None
+    execution_grant_public_keys: dict[str, str] = Field(default_factory=dict)
+    execution_grant_retired_at: dict[str, int] = Field(default_factory=dict)
+    execution_grant_lifetime_seconds: int = 120
     mcp_server_url: str | None = None
     supported_cities: tuple[str, ...] = ("Bengaluru", "Chennai", "Delhi", "Hyderabad", "Mumbai", "Pune")
 
@@ -53,12 +60,85 @@ class Settings(BaseSettings):
             raise ValueError("JWT_SECRET_KEY must contain sufficient variation")
         return value
 
+    @field_validator("execution_grant_private_key")
+    @classmethod
+    def validate_execution_grant_private_key(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        if not value.get_secret_value().strip():
+            raise ValueError("EXECUTION_GRANT_PRIVATE_KEY must not be empty")
+        return value
+
+    @field_validator("execution_grant_active_kid")
+    @classmethod
+    def validate_execution_grant_active_kid(cls, value: str | None) -> str | None:
+        if value is not None and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", value) is None:
+            raise ValueError("EXECUTION_GRANT_ACTIVE_KID is malformed")
+        return value
+
+    @field_validator("execution_grant_public_keys", mode="before")
+    @classmethod
+    def validate_execution_grant_public_keys(cls, value: object) -> dict[str, str]:
+        if not isinstance(value, dict):
+            raise ValueError("EXECUTION_GRANT_PUBLIC_KEYS must be a key-to-PEM mapping")
+        for kid, pem in value.items():
+            if (
+                not isinstance(kid, str)
+                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", kid) is None
+                or not isinstance(pem, str)
+                or not pem.strip()
+                or "PRIVATE KEY" in pem
+            ):
+                raise ValueError("EXECUTION_GRANT_PUBLIC_KEYS contains malformed key data")
+        return value
+
+    @field_validator("execution_grant_retired_at", mode="before")
+    @classmethod
+    def validate_execution_grant_retired_at(cls, value: object) -> dict[str, int]:
+        if not isinstance(value, dict) or any(
+            not isinstance(kid, str) or type(retired_at) is not int
+            for kid, retired_at in value.items()
+        ):
+            raise ValueError("EXECUTION_GRANT_RETIRED_AT must map key IDs to integer UTC epoch seconds")
+        return value
+
+    @field_validator("execution_grant_lifetime_seconds")
+    @classmethod
+    def validate_execution_grant_lifetime(cls, value: int) -> int:
+        if not 30 <= value <= 300:
+            raise ValueError("Execution-grant lifetime must be between 30 and 300 seconds")
+        return value
+
     @field_validator("jwt_access_token_expire_seconds")
     @classmethod
     def validate_token_lifetime(cls, value: int) -> int:
         if not 60 <= value <= 86_400:
             raise ValueError("JWT access token lifetime must be between 60 and 86400 seconds")
         return value
+
+    @model_validator(mode="after")
+    def validate_execution_grant_registry(self) -> Settings:
+        private_key = self.execution_grant_private_key
+        active_kid = self.execution_grant_active_kid
+        public_keys = self.execution_grant_public_keys
+        retired_at = self.execution_grant_retired_at
+        if private_key is None and active_kid is None and not public_keys and not retired_at:
+            return self
+        if active_kid is None or active_kid not in public_keys or not public_keys:
+            raise ValueError("Execution-grant configuration requires an active kid in the public-key registry")
+        retired_kids = set(public_keys) - {active_kid}
+        if set(retired_at) != retired_kids:
+            raise ValueError("Every non-active execution-grant key requires bounded retirement metadata")
+        if any(type(value) is not int or value <= 0 for value in retired_at.values()):
+            raise ValueError("Execution-grant retirement timestamps must be positive UTC epoch seconds")
+        if any(value > int(time.time()) for value in retired_at.values()):
+            raise ValueError("Execution-grant retirement timestamps cannot be in the future")
+        if private_key is not None and hmac.compare_digest(
+            private_key.get_secret_value().encode("utf-8"),
+            self.jwt_secret_key.get_secret_value().encode("utf-8"),
+        ):
+            raise ValueError("Execution-grant private key must be separate from JWT_SECRET_KEY")
+        return self
 
     model_config = SettingsConfigDict(
         env_file=Path(__file__).resolve().parents[1] / ".env",
