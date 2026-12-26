@@ -27,19 +27,21 @@ from backend.app.services.conversation_sessions import (
     serialize_conversation_state,
 )
 from backend.app.services.conversation_turns import (
+    ConversationExecutionFenceConflict,
+    ConversationExecutionIdentity,
     ConversationSessionTurnClaimConflict,
     ConversationTurnAlreadyExists,
-    ConversationTurnExecutionStartConflict,
     ConversationTurnFingerprintConflict,
     ConversationTurnReconciliationConflict,
     ConversationTurnNotFound,
     InvalidConversationTurn,
     canonicalize_idempotency_key,
     claim_conversation_session_turn,
+    activate_conversation_execution_fence,
     fingerprint_chat_request,
     load_conversation_turn_for_request,
-    mark_conversation_turn_execution_started,
-    mark_conversation_turn_uncertain,
+    mark_conversation_turn_uncertain_and_revoke_fence,
+    finish_conversation_execution_fence_in_transaction,
     release_conversation_session_turn_claim_in_transaction,
     release_unstarted_conversation_turn,
     reserve_conversation_turn,
@@ -143,8 +145,11 @@ async def chat(
         ) from None
     turn = None
     graph_started = False
-    execution_start_attempted = False
+    fence_activation_attempted = False
+    execution_identity: ConversationExecutionIdentity | None = None
     claim_acquired = False
+    reserved_turn_id: UUID | None = None
+    turn_owner_id: UUID | None = None
     try:
         try:
             request_fingerprint = fingerprint_chat_request(body.message, body.session_id)
@@ -221,6 +226,11 @@ async def chat(
             request_fingerprint=request_fingerprint,
             session_id=session_id,
         )
+        # Preserve scalar IDs for exception handling: rollback expires ORM rows,
+        # and reading their attributes afterward can autobegin a transaction
+        # before a clean-session lifecycle helper is called.
+        reserved_turn_id = turn.id
+        turn_owner_id = current_user.id
         # reserve_conversation_turn commits the unique IN_PROGRESS row before any
         # model or MCP execution. New-session requests keep null in the fingerprint.
         if session_id is not None:
@@ -242,9 +252,16 @@ async def chat(
         # construction fails, no model or MCP execution was authorized and the
         # unstarted reservation can be cleaned up safely.
         graph = create_agent_graph()
-        execution_start_attempted = True
-        mark_conversation_turn_execution_started(
-            db, turn_id=turn.id, user_id=current_user.id
+        # This commits the execution-start marker and server-owned fence in one
+        # short transaction. Existing-session activation is bound to the exact
+        # claim; new-session activation is turn-scoped. A graph is never invoked
+        # if activation fails or its commit acknowledgement is ambiguous.
+        fence_activation_attempted = True
+        execution_identity = activate_conversation_execution_fence(
+            db,
+            turn_id=turn.id,
+            user_id=current_user.id,
+            expected_session_version=expected_version,
         )
         graph_started = True
         result = await graph.ainvoke(state, config=invocation_config)
@@ -313,6 +330,17 @@ async def chat(
             raise ConversationTurnReconciliationConflict(
                 "The conversation turn is no longer eligible for completion."
             )
+        # Fence finish, response/session persistence, completed status, and claim
+        # release are committed together below. A rollback leaves the active
+        # fence and claim for conservative UNCERTAIN handling.
+        finish_conversation_execution_fence_in_transaction(
+            db,
+            user_id=current_user.id,
+            turn_id=turn.id,
+            execution_id=execution_identity.execution_id,
+            generation=execution_identity.generation,
+            session_id=execution_identity.session_id,
+        )
         if claim_acquired and session_id is not None:
             release_conversation_session_turn_claim_in_transaction(
                 db,
@@ -328,30 +356,30 @@ async def chat(
             status_code=status.HTTP_409_CONFLICT,
             detail="This Idempotency-Key has already been used for a chat turn",
         ) from None
-    except ConversationTurnExecutionStartConflict:
-        # The conditional marker transition did not occur. Remove only this
-        # request's still-unstarted row; release_unstarted also checks the null
-        # marker so it cannot delete a started turn.
-        db.rollback()
-        if turn is not None:
-            try:
-                release_unstarted_conversation_turn(
-                    db, turn_id=turn.id, user_id=current_user.id
-                )
-            except Exception:
-                db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Conversation turn is no longer available for execution",
-        ) from None
-    except ConversationTurnReconciliationConflict:
+    except (ConversationTurnReconciliationConflict, ConversationExecutionFenceConflict):
         db.rollback()
         # Reconciliation is terminal. The IN_PROGRESS-only uncertainty update
         # cannot overwrite it, and the finalization rollback preserves whichever
         # status and claim/audit transaction won.
         if turn is not None and graph_started:
             try:
-                mark_conversation_turn_uncertain(db, turn_id=turn.id, user_id=current_user.id)
+                mark_conversation_turn_uncertain_and_revoke_fence(
+                    db,
+                    turn_id=reserved_turn_id,
+                    user_id=turn_owner_id,
+                    execution_identity=execution_identity,
+                )
+            except Exception:
+                db.rollback()
+        elif turn is not None and fence_activation_attempted and execution_identity is None:
+            # The activation service's typed conflict is a definite, rolled-back
+            # precondition/uniqueness failure. Remove only this still-unstarted
+            # owner-scoped reservation; ambiguous database errors take the generic
+            # path below and deliberately retain the idempotency record.
+            try:
+                release_unstarted_conversation_turn(
+                    db, turn_id=reserved_turn_id, user_id=turn_owner_id
+                )
             except Exception:
                 db.rollback()
         raise HTTPException(
@@ -364,16 +392,21 @@ async def chat(
         # FK cascade can remove only a claim referencing this exact turn, never the
         # other request's winning claim.
         db.rollback()
-        if turn is not None and not graph_started and not execution_start_attempted:
+        if turn is not None and not graph_started:
             try:
                 release_unstarted_conversation_turn(
-                    db, turn_id=turn.id, user_id=current_user.id
+                    db, turn_id=reserved_turn_id, user_id=turn_owner_id
                 )
             except Exception:
                 db.rollback()
-        elif turn is not None and (graph_started or execution_start_attempted):
+        elif turn is not None:
             try:
-                mark_conversation_turn_uncertain(db, turn_id=turn.id, user_id=current_user.id)
+                mark_conversation_turn_uncertain_and_revoke_fence(
+                    db,
+                    turn_id=reserved_turn_id,
+                    user_id=turn_owner_id,
+                    execution_identity=execution_identity,
+                )
             except Exception:
                 db.rollback()
             raise HTTPException(
@@ -388,13 +421,18 @@ async def chat(
         db.rollback()
         if turn is not None:
             try:
-                if graph_started or execution_start_attempted:
-                    mark_conversation_turn_uncertain(db, turn_id=turn.id, user_id=current_user.id)
+                if graph_started or fence_activation_attempted:
+                    mark_conversation_turn_uncertain_and_revoke_fence(
+                        db,
+                        turn_id=reserved_turn_id,
+                        user_id=turn_owner_id,
+                        execution_identity=execution_identity,
+                    )
                 else:
-                    release_unstarted_conversation_turn(db, turn_id=turn.id, user_id=current_user.id)
+                    release_unstarted_conversation_turn(db, turn_id=reserved_turn_id, user_id=turn_owner_id)
             except Exception:
                 db.rollback()
-            if graph_started or execution_start_attempted:
+            if graph_started or fence_activation_attempted:
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="Agent service is temporarily unavailable",
@@ -403,9 +441,14 @@ async def chat(
                             detail="Conversation session was not found") from None
     except ConversationSessionVersionConflict:
         db.rollback()
-        if turn is not None and (graph_started or execution_start_attempted):
+        if turn is not None and (graph_started or fence_activation_attempted):
             try:
-                mark_conversation_turn_uncertain(db, turn_id=turn.id, user_id=current_user.id)
+                mark_conversation_turn_uncertain_and_revoke_fence(
+                    db,
+                    turn_id=reserved_turn_id,
+                    user_id=turn_owner_id,
+                    execution_identity=execution_identity,
+                )
             except Exception:
                 db.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT,
@@ -414,10 +457,15 @@ async def chat(
         db.rollback()
         if turn is not None:
             try:
-                if graph_started or execution_start_attempted:
-                    mark_conversation_turn_uncertain(db, turn_id=turn.id, user_id=current_user.id)
+                if graph_started or fence_activation_attempted:
+                    mark_conversation_turn_uncertain_and_revoke_fence(
+                        db,
+                        turn_id=reserved_turn_id,
+                        user_id=turn_owner_id,
+                        execution_identity=execution_identity,
+                    )
                 else:
-                    release_unstarted_conversation_turn(db, turn_id=turn.id, user_id=current_user.id)
+                    release_unstarted_conversation_turn(db, turn_id=reserved_turn_id, user_id=turn_owner_id)
             except Exception:
                 # Keeping IN_PROGRESS is fail-closed: a duplicate remains blocked.
                 db.rollback()

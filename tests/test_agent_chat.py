@@ -22,6 +22,7 @@ from backend.app.database import create_database_engine, create_session_factory,
 from backend.app.main import app
 from backend.app.models import (
     Base,
+    ConversationExecutionFence,
     ConversationSession,
     ConversationSessionTurnClaim,
     ConversationTurn,
@@ -36,9 +37,9 @@ from backend.app.services.conversation_sessions import (
     save_conversation_state as real_save_conversation_state,
 )
 from backend.app.services.conversation_turns import (
-    ConversationTurnExecutionStartConflict,
+    ConversationExecutionFenceConflict,
+    activate_conversation_execution_fence as real_activate_execution_fence,
     fingerprint_chat_request,
-    mark_conversation_turn_execution_started as real_mark_execution_started,
     reconcile_conversation_turn,
 )
 from agent.graph import create_agent_graph
@@ -183,20 +184,24 @@ def test_chat_commits_reservation_before_graph_and_completes_atomically(chat_con
     user_id, token = _user(factory)
     key = uuid4()
     observed = []
-    marker_sessions = []
-    real_marker = agent_chat.mark_conversation_turn_execution_started
+    activation_sessions = []
+    identities = []
+    real_activation = agent_chat.activate_conversation_execution_fence
 
-    def capture_marker(db, **kwargs):
-        result = real_marker(db, **kwargs)
-        marker_sessions.append(db)
+    def capture_activation(db, **kwargs):
+        result = real_activation(db, **kwargs)
+        activation_sessions.append(db)
+        identities.append(result)
         return result
 
-    monkeypatch.setattr(agent_chat, "mark_conversation_turn_execution_started", capture_marker)
+    monkeypatch.setattr(agent_chat, "activate_conversation_execution_fence", capture_activation)
 
     class FakeGraph:
         async def ainvoke(self, state, config):
-            assert marker_sessions and not marker_sessions[-1].in_transaction()
+            assert activation_sessions and not activation_sessions[-1].in_transaction()
             assert config["configurable"]["authorization"] == f"Bearer {token}"
+            assert "execution_id" not in repr(config)
+            assert "execution_id" not in repr(state)
             with factory() as db:
                 turn = db.scalar(select(ConversationTurn).where(
                     ConversationTurn.user_id == user_id,
@@ -205,6 +210,12 @@ def test_chat_commits_reservation_before_graph_and_completes_atomically(chat_con
                 assert turn is not None
                 observed.append((turn.status, turn.session_id, turn.request_fingerprint,
                                  turn.execution_started_at is not None))
+                fence = db.scalar(select(ConversationExecutionFence).where(
+                    ConversationExecutionFence.turn_id == turn.id
+                ))
+                assert fence is not None and fence.state == "ACTIVE"
+                assert fence.execution_id == identities[-1].execution_id
+                assert fence.generation == identities[-1].generation
             return {**state, "messages": [*state["messages"], AIMessage(content="Saved securely.")]}
 
     monkeypatch.setattr(agent_chat, "create_agent_graph", lambda: FakeGraph())
@@ -225,6 +236,13 @@ def test_chat_commits_reservation_before_graph_and_completes_atomically(chat_con
         assert turn.completed_response == response.json()
         assert token not in repr(turn.completed_response)
         assert "mcp.internal" not in repr(turn.completed_response)
+        fence = db.scalar(select(ConversationExecutionFence).where(
+            ConversationExecutionFence.turn_id == turn.id
+        ))
+        assert fence is not None and fence.state == "FINISHED"
+        assert fence.execution_id == identities[0].execution_id
+        assert fence.generation_scope_kind == "TURN"
+        assert fence.session_id is None
         assert db.scalar(select(func.count()).select_from(ConversationSessionTurnClaim)) == 0
 
 
@@ -240,14 +258,21 @@ def test_existing_session_claim_is_visible_to_graph_and_released_atomically(chat
         initial_version = initial.version
 
     claim_sessions = []
+    identities = []
     release_observations = []
     real_claim = agent_chat.claim_conversation_session_turn
+    real_activation = agent_chat.activate_conversation_execution_fence
     real_release_in_transaction = agent_chat.release_conversation_session_turn_claim_in_transaction
 
     def capture_claim(db, **kwargs):
         result = real_claim(db, **kwargs)
         claim_sessions.append(db)
         return result
+
+    def capture_activation(db, **kwargs):
+        identity = real_activation(db, **kwargs)
+        identities.append(identity)
+        return identity
 
     def capture_release(db, **kwargs):
         assert db.in_transaction()
@@ -264,6 +289,7 @@ def test_existing_session_claim_is_visible_to_graph_and_released_atomically(chat
         return real_release_in_transaction(db, **kwargs)
 
     monkeypatch.setattr(agent_chat, "claim_conversation_session_turn", capture_claim)
+    monkeypatch.setattr(agent_chat, "activate_conversation_execution_fence", capture_activation)
     monkeypatch.setattr(
         agent_chat, "release_conversation_session_turn_claim_in_transaction", capture_release
     )
@@ -278,6 +304,12 @@ def test_existing_session_claim_is_visible_to_graph_and_released_atomically(chat
                 assert turn is not None and turn.status == "IN_PROGRESS"
                 assert turn.session_id == UUID(session_id)
                 assert turn.execution_started_at is not None
+                fence = db.scalar(select(ConversationExecutionFence).where(
+                    ConversationExecutionFence.turn_id == turn.id
+                ))
+                assert fence is not None and fence.state == "ACTIVE"
+                assert fence.session_id == UUID(session_id)
+                assert identities and fence.execution_id == identities[-1].execution_id
             return {**state, "messages": [
                 *state["messages"], AIMessage(content="Claimed and completed.")
             ]}
@@ -297,9 +329,17 @@ def test_existing_session_claim_is_visible_to_graph_and_released_atomically(chat
         )
         assert saved.version == initial_version + 1
         assert db.get(ConversationSessionTurnClaim, UUID(session_id)) is None
+        turn = db.scalar(select(ConversationTurn).where(
+            ConversationTurn.session_id == UUID(session_id),
+            ConversationTurn.status == "COMPLETED",
+        ).order_by(ConversationTurn.created_at.desc()))
+        fence = db.scalar(select(ConversationExecutionFence).where(
+            ConversationExecutionFence.turn_id == turn.id
+        ))
+        assert fence is not None and fence.state == "FINISHED"
 
 
-def test_marker_failure_prevents_graph_and_cleans_only_unstarted_turn(chat_context, monkeypatch):
+def test_fence_activation_failure_prevents_graph_and_cleans_unstarted_turn(chat_context, monkeypatch):
     client, factory = chat_context
     user_id, token = _user(factory)
     key = uuid4()
@@ -312,12 +352,12 @@ def test_marker_failure_prevents_graph_and_cleans_only_unstarted_turn(chat_conte
 
     monkeypatch.setattr(agent_chat, "create_agent_graph", lambda: NeverGraph())
 
-    def fail_marker(*args, **kwargs):
-        raise ConversationTurnExecutionStartConflict("safe conflict")
+    def fail_activation(*args, **kwargs):
+        raise ConversationExecutionFenceConflict("safe conflict")
 
-    monkeypatch.setattr(agent_chat, "mark_conversation_turn_execution_started", fail_marker)
+    monkeypatch.setattr(agent_chat, "activate_conversation_execution_fence", fail_activation)
     response = client.post(
-        "/api/agent/chat", json={"message": "marker failure"},
+        "/api/agent/chat", json={"message": "fence activation failure"},
         headers={"Authorization": f"Bearer {token}", "Idempotency-Key": str(key)},
     )
     assert response.status_code == 409
@@ -329,34 +369,36 @@ def test_marker_failure_prevents_graph_and_cleans_only_unstarted_turn(chat_conte
         )) is None
 
 
-def test_ambiguous_failure_after_marker_never_replays_or_deletes_turn(chat_context, monkeypatch):
+def test_ambiguous_fence_activation_commit_never_runs_or_replays(chat_context, monkeypatch):
     client, factory = chat_context
     user_id, token = _user(factory)
+    session_id = _create_chat_with_history(client, token, monkeypatch)
     key = uuid4()
     graph_calls = []
-    marker_committed = []
+    activation_committed = []
 
     class NeverGraph:
         async def ainvoke(self, state, config):
             graph_calls.append(True)
-            raise AssertionError("ambiguous marker result must not invoke graph")
+            raise AssertionError("ambiguous fence activation must not invoke graph")
 
     monkeypatch.setattr(agent_chat, "create_agent_graph", lambda: NeverGraph())
 
     def commit_then_raise(db, **kwargs):
-        real_mark_execution_started(db, **kwargs)
-        marker_committed.append(True)
+        real_activate_execution_fence(db, **kwargs)
+        activation_committed.append(True)
         raise RuntimeError("simulated lost acknowledgement")
 
     monkeypatch.setattr(
-        agent_chat, "mark_conversation_turn_execution_started", commit_then_raise
+        agent_chat, "activate_conversation_execution_fence", commit_then_raise
     )
     response = client.post(
-        "/api/agent/chat", json={"message": "marker acknowledgement lost"},
+        "/api/agent/chat",
+        json={"message": "fence acknowledgement lost", "session_id": session_id},
         headers={"Authorization": f"Bearer {token}", "Idempotency-Key": str(key)},
     )
     assert response.status_code == 503
-    assert marker_committed == [True]
+    assert activation_committed == [True]
     assert graph_calls == []
     with factory() as db:
         turn = db.scalar(select(ConversationTurn).where(
@@ -366,8 +408,15 @@ def test_ambiguous_failure_after_marker_never_replays_or_deletes_turn(chat_conte
         assert turn is not None
         assert turn.status == "UNCERTAIN"
         assert turn.execution_started_at is not None
+        fence = db.scalar(select(ConversationExecutionFence).where(
+            ConversationExecutionFence.turn_id == turn.id
+        ))
+        assert fence is not None and fence.state == "REVOKED"
+        claim = db.get(ConversationSessionTurnClaim, UUID(session_id))
+        assert claim is not None and claim.active_turn_id == turn.id
     retry = client.post(
-        "/api/agent/chat", json={"message": "marker acknowledgement lost"},
+        "/api/agent/chat",
+        json={"message": "fence acknowledgement lost", "session_id": session_id},
         headers={"Authorization": f"Bearer {token}", "Idempotency-Key": str(key)},
     )
     assert retry.status_code == 409
@@ -606,6 +655,10 @@ def test_completed_new_session_turn_replays_exact_snapshot_with_canonical_key(ch
         session = db.get(ConversationSession, UUID(first.json()["session_id"]))
         assert turn is not None and turn.status == "COMPLETED"
         assert session.version == 1
+        fence = db.scalar(select(ConversationExecutionFence).where(
+            ConversationExecutionFence.turn_id == turn.id
+        ))
+        assert fence is not None and fence.state == "FINISHED"
         assert db.scalar(select(func.count()).select_from(ConversationSessionTurnClaim)) == 0
 
 
@@ -668,6 +721,10 @@ def test_existing_session_replay_after_later_turn_preserves_response_and_history
             ConversationTurn.idempotency_key == str(first_key)
         ))
         assert first_turn.status == "COMPLETED"
+        first_fence = db.scalar(select(ConversationExecutionFence).where(
+            ConversationExecutionFence.turn_id == first_turn.id
+        ))
+        assert first_fence is not None and first_fence.state == "FINISHED"
 
 
 def test_replay_payload_or_session_mismatch_returns_409_before_execution(chat_context, monkeypatch):
@@ -1286,6 +1343,19 @@ def test_stale_session_version_returns_409_without_retry(chat_context, monkeypat
                         headers={"Authorization": f"Bearer {token}"})
     session_id = UUID(first.json()["session_id"])
     key = str(uuid4())
+    uncertainty_errors = []
+    uncertainty_tx_states = []
+    real_uncertainty = agent_chat.mark_conversation_turn_uncertain_and_revoke_fence
+
+    def capture_uncertainty(*args, **kwargs):
+        uncertainty_tx_states.append(args[0].in_transaction())
+        try:
+            return real_uncertainty(*args, **kwargs)
+        except Exception as exc:
+            uncertainty_errors.append(type(exc).__name__ + ": " + str(exc))
+            raise
+
+    monkeypatch.setattr(agent_chat, "mark_conversation_turn_uncertain_and_revoke_fence", capture_uncertainty)
 
     def stale_save(db, **kwargs):
         return real_save_conversation_state(db, **{**kwargs, "expected_version": kwargs["expected_version"] + 1})
@@ -1296,6 +1366,8 @@ def test_stale_session_version_returns_409_without_retry(chat_context, monkeypat
     assert response.status_code == 409
     assert response.json() == {"detail": "Conversation session was updated; submit the turn again"}
     assert len(calls) == 2  # One graph execution per request; no retry after conflict.
+    assert uncertainty_tx_states == [False]
+    assert uncertainty_errors == []
     with factory() as db:
         row = load_conversation_session(db, session_id=session_id, user_id=user_id)
         state = deserialize_conversation_state(row.conversation_state)
@@ -1306,6 +1378,10 @@ def test_stale_session_version_returns_409_without_retry(chat_context, monkeypat
         assert turn.status == "UNCERTAIN"
         claim = db.get(ConversationSessionTurnClaim, session_id)
         assert claim is not None and claim.active_turn_id == turn.id
+        fence = db.scalar(select(ConversationExecutionFence).where(
+            ConversationExecutionFence.turn_id == turn.id
+        ))
+        assert fence is not None and fence.state == "REVOKED"
 
 
 def test_existing_session_graph_failure_marks_uncertain_and_keeps_claim(chat_context, monkeypatch):
@@ -1347,8 +1423,61 @@ def test_existing_session_graph_failure_marks_uncertain_and_keeps_claim(chat_con
         )
         assert turn is not None and turn.status == "UNCERTAIN"
         assert claim is not None and claim.active_turn_id == turn.id
+        fence = db.scalar(select(ConversationExecutionFence).where(
+            ConversationExecutionFence.turn_id == turn.id
+        ))
+        assert fence is not None and fence.state == "REVOKED"
         assert after.version == version_before
         assert after.conversation_state == state_before
+
+
+def test_finalization_failure_rolls_back_completion_then_revokes_fence(chat_context, monkeypatch):
+    client, factory = chat_context
+    user_id, token = _user(factory)
+    session_id = _create_chat_with_history(client, token, monkeypatch)
+    with factory() as db:
+        before = load_conversation_session(
+            db, session_id=UUID(session_id), user_id=user_id,
+            supported_cities=SETTINGS.supported_cities,
+        )
+        state_before = before.conversation_state
+        version_before = before.version
+
+    class SuccessfulGraph:
+        async def ainvoke(self, state, config):
+            return {**state, "messages": [*state["messages"], AIMessage(content="Graph finished.")]}
+
+    def fail_finish(*args, **kwargs):
+        raise RuntimeError("simulated atomic finalization failure")
+
+    monkeypatch.setattr(agent_chat, "create_agent_graph", lambda: SuccessfulGraph())
+    monkeypatch.setattr(agent_chat, "finish_conversation_execution_fence_in_transaction", fail_finish)
+    key = str(uuid4())
+    response = client.post(
+        "/api/agent/chat",
+        json={"message": "finish but do not save", "session_id": session_id},
+        headers={"Authorization": f"Bearer {token}", "Idempotency-Key": key},
+    )
+    assert response.status_code == 503
+    with factory() as db:
+        turn = db.scalar(select(ConversationTurn).where(
+            ConversationTurn.user_id == user_id,
+            ConversationTurn.idempotency_key == key,
+        ))
+        session = load_conversation_session(
+            db, session_id=UUID(session_id), user_id=user_id,
+            supported_cities=SETTINGS.supported_cities,
+        )
+        claim = db.get(ConversationSessionTurnClaim, UUID(session_id))
+        fence = db.scalar(select(ConversationExecutionFence).where(
+            ConversationExecutionFence.turn_id == turn.id
+        ))
+        assert turn.status == "UNCERTAIN"
+        assert turn.completed_response is None
+        assert session.version == version_before
+        assert session.conversation_state == state_before
+        assert claim is not None and claim.active_turn_id == turn.id
+        assert fence is not None and fence.state == "REVOKED"
 
 
 def test_simultaneous_different_keys_same_session_only_one_enters_graph(chat_context, monkeypatch):
