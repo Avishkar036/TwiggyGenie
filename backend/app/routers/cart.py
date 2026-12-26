@@ -3,15 +3,22 @@
 from decimal import Decimal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import func, select
+from fastapi import APIRouter, Depends, Header, HTTPException, status
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 from sqlalchemy.orm.exc import StaleDataError
 
-from backend.app.auth import get_current_user
+from backend.app.auth import get_auth_settings, get_current_user
+from backend.app.config import Settings
 from backend.app.database import get_db
 from backend.app.models import Cart, CartItem, DietaryProfile, Dish, User
+from backend.app.services.commerce_execution_authorization import (
+    CartExecutionGrantDenied,
+    authorize_cart_mutation_in_transaction,
+    verify_cart_execution_grant,
+)
 from backend.app.schemas import (
     CartAddItemRequest,
     CartQuantityUpdateRequest,
@@ -23,8 +30,53 @@ router = APIRouter(prefix="/api/cart", tags=["cart"])
 
 
 def _lock_user(db: Session, user_id: UUID) -> None:
-    """Serialize cart creation and writes for one user on databases with row locks."""
+    """Serialize cart creation and writes on PostgreSQL and SQLite."""
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite ignores SELECT FOR UPDATE. A conditional no-op UPDATE obtains
+        # its single-writer reservation before a cart existence check.
+        locked = db.execute(
+            update(User)
+            .where(User.id == user_id)
+            .values(updated_at=User.updated_at)
+        )
+        if locked.rowcount != 1:
+            raise HTTPException(status_code=401, detail="Authentication required")
+        return
     db.scalar(select(User.id).where(User.id == user_id).with_for_update())
+
+
+def _verified_cart_grant(
+    execution_grant: str | None,
+    *,
+    required: bool,
+    db: Session,
+    user: User,
+    settings: Settings,
+):
+    try:
+        claims = verify_cart_execution_grant(
+            execution_grant,
+            user_id=user.id,
+            settings=settings,
+            required=required,
+        )
+        if claims is not None:
+            authorize_cart_mutation_in_transaction(
+                db, user_id=user.id, claims=claims
+            )
+        return claims
+    except CartExecutionGrantDenied:
+        db.rollback()
+        raise HTTPException(
+            status_code=403,
+            detail="Execution authorization is invalid, expired, or unavailable",
+        ) from None
+    except OperationalError:
+        db.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail="Cart authorization is temporarily unavailable",
+        ) from None
 
 
 def _active_cart(db: Session, user_id: UUID) -> Cart | None:
@@ -151,16 +203,64 @@ def _find_owned_active_item(db: Session, user_id: UUID, item_id: UUID) -> CartIt
 
 @router.get("", response_model=CartResponse)
 def get_cart(
+    execution_grant: str | None = Header(default=None, alias="X-Twiggy-Execution-Grant"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    settings: Settings = Depends(get_auth_settings),
 ) -> CartResponse:
     """Retrieve the authenticated user's active cart, creating an empty one if needed."""
-    _lock_user(db, current_user.id)
+    try:
+        claims = verify_cart_execution_grant(
+            execution_grant,
+            user_id=current_user.id,
+            settings=settings,
+            required=False,
+        )
+    except CartExecutionGrantDenied:
+        db.rollback()
+        raise HTTPException(
+            status_code=403,
+            detail="Execution authorization is invalid, expired, or unavailable",
+        ) from None
     cart = _active_cart(db, current_user.id)
     if cart is None:
-        cart = Cart(user_id=current_user.id, status="active")
-        db.add(cart)
-        _commit_cart_write(db)
+        if claims is None:
+            # Keep the read-only legacy path grantless, but serialize the
+            # existence recheck before deciding that creation is forbidden.
+            _lock_user(db, current_user.id)
+            cart = _active_cart(db, current_user.id)
+            if cart is not None:
+                return _cart_response(cart)
+            db.rollback()
+            raise HTTPException(
+                status_code=403,
+                detail="Execution authorization is required to create a cart",
+            )
+        try:
+            authorize_cart_mutation_in_transaction(
+                db, user_id=current_user.id, claims=claims
+            )
+        except CartExecutionGrantDenied:
+            db.rollback()
+            raise HTTPException(
+                status_code=403,
+                detail="Execution authorization is invalid, expired, or unavailable",
+            ) from None
+        except OperationalError:
+            db.rollback()
+            raise HTTPException(
+                status_code=503,
+                detail="Cart authorization is temporarily unavailable",
+            ) from None
+        # Fence/session serialization always precedes the user row lock, matching
+        # POST /api/cart/items and avoiding a PostgreSQL lock-order cycle with
+        # concurrent fence revocation.
+        _lock_user(db, current_user.id)
+        cart = _active_cart(db, current_user.id)
+        if cart is None:
+            cart = Cart(user_id=current_user.id, status="active")
+            db.add(cart)
+            _commit_cart_write(db)
         cart = _active_cart(db, current_user.id)
     assert cart is not None
     _validate_cart(cart, _profile_for_user(db, current_user.id))
@@ -170,10 +270,22 @@ def get_cart(
 @router.post("/items", response_model=CartResponse)
 def add_cart_item(
     request: CartAddItemRequest,
+    execution_grant: str | None = Header(default=None, alias="X-Twiggy-Execution-Grant"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    settings: Settings = Depends(get_auth_settings),
 ) -> CartResponse:
     """Add a catalog dish using its current server-side price snapshot."""
+    if execution_grant is None:
+        raise HTTPException(status_code=403, detail="Execution authorization is required")
+    claims = _verified_cart_grant(
+        execution_grant,
+        required=True,
+        db=db,
+        user=current_user,
+        settings=settings,
+    )
+    assert claims is not None
     _lock_user(db, current_user.id)
     dish = db.get(Dish, request.dish_id)
     if dish is None:

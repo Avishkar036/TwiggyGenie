@@ -92,6 +92,20 @@ def _verify_optional_execution_grant(headers: Any) -> None:
         raise ToolError("Execution authorization is unavailable.") from None
 
 
+def _execution_grant_request_kwargs(context: Context) -> dict[str, str]:
+    """Forward only the current MCP request's verified grant to Commerce."""
+    matches = [
+        value
+        for key, value in (context.headers or {}).items()
+        if isinstance(key, str) and key.lower() == EXECUTION_GRANT_HEADER.lower()
+    ]
+    if not matches:
+        return {}
+    if len(matches) != 1 or not isinstance(matches[0], str) or not matches[0]:
+        raise ToolError("Execution authorization is invalid.")
+    return {"execution_grant": matches[0]}
+
+
 def get_commerce_client() -> CommerceAPIClient:
     """Build a client without storing request credentials in server state."""
     settings = Settings.from_environment()
@@ -150,6 +164,7 @@ def create_app():
                 "GET",
                 "/api/restaurants",
                 authorization=authorization,
+                **_execution_grant_request_kwargs(ctx),
                 params=params,
             )
         except httpx2.HTTPError:
@@ -214,6 +229,7 @@ def create_app():
                 "GET",
                 f"/api/restaurants/{restaurant_id}/menu",
                 authorization=authorization,
+                **_execution_grant_request_kwargs(ctx),
                 params=params,
             )
         except httpx2.HTTPError:
@@ -270,6 +286,7 @@ def create_app():
                 "POST",
                 "/api/cart/items",
                 authorization=authorization,
+                **_execution_grant_request_kwargs(ctx),
                 json={"dish_id": dish_id, "quantity": quantity},
             )
         except httpx2.HTTPError:
@@ -319,6 +336,7 @@ def create_app():
                 "GET",
                 "/api/cart",
                 authorization=authorization,
+                **_execution_grant_request_kwargs(ctx),
             )
         except httpx2.HTTPError:
             raise ToolError("Cart retrieval is temporarily unavailable.") from None
@@ -383,6 +401,7 @@ def create_app():
                 "POST",
                 "/api/orders/preview",
                 authorization=authorization,
+                **_execution_grant_request_kwargs(ctx),
                 json=request_body,
             )
         except httpx2.HTTPError:
@@ -432,6 +451,7 @@ def create_app():
                 "POST",
                 "/api/orders",
                 authorization=authorization,
+                **_execution_grant_request_kwargs(ctx),
                 json={"confirmation_id": str(confirmation_id)},
             )
         except httpx2.HTTPError:
@@ -482,6 +502,7 @@ def create_app():
                 "GET",
                 f"/api/orders/{order_id}",
                 authorization=authorization,
+                **_execution_grant_request_kwargs(ctx),
             )
         except httpx2.HTTPError:
             raise ToolError("Order tracking is temporarily unavailable.") from None
@@ -528,6 +549,7 @@ def create_app():
                 "POST",
                 f"/api/orders/{order_id}/cancel",
                 authorization=authorization,
+                **_execution_grant_request_kwargs(ctx),
             )
         except httpx2.HTTPError:
             raise ToolError("Order cancellation is temporarily unavailable.") from None

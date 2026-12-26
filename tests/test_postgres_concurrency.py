@@ -10,10 +10,12 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import json
 from contextlib import contextmanager
+from pathlib import Path
 from threading import Barrier, Event, Lock, local
 from uuid import UUID, uuid4
 
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import and_, create_engine, delete, event, select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
@@ -24,11 +26,18 @@ pytest_plugins = ("test_postgres_migrations",)
 from alembic import command
 
 from backend.app.models import (
+    Cart,
+    CartItem,
     ConversationExecutionFence,
     ConversationSession,
     ConversationSessionTurnClaim,
     ConversationTurn,
     User,
+)
+from backend.app.config import Settings
+from backend.app.services.commerce_execution_authorization import (
+    CartExecutionGrantDenied,
+    authorize_cart_mutation_in_transaction,
 )
 from backend.app.services import conversation_turns as turn_service
 from backend.app.services.conversation_turns import (
@@ -48,6 +57,22 @@ from backend.app.services.conversation_turns import (
     reserve_conversation_turn,
     revoke_conversation_execution_fence,
     validate_conversation_execution_fence,
+)
+from backend.app.services.execution_grants import (
+    issue_execution_grant,
+    verify_execution_grant,
+)
+
+
+_GRANT_KEY_DIR = Path(__file__).parent / "fixtures" / "execution_grant_test_keys"
+_GRANT_PRIVATE = (_GRANT_KEY_DIR / "signer_a_private.pem").read_text(encoding="ascii")
+_GRANT_PUBLIC = (_GRANT_KEY_DIR / "signer_a_public.pem").read_text(encoding="ascii")
+_CART_GRANT_SETTINGS = Settings(
+    _env_file=None,
+    jwt_secret_key=SecretStr("postgres-cart-fence-test-secret-32-bytes!"),
+    execution_grant_private_key=SecretStr(_GRANT_PRIVATE),
+    execution_grant_active_kid="postgres-cart-test",
+    execution_grant_public_keys={"postgres-cart-test": _GRANT_PUBLIC},
 )
 
 
@@ -124,6 +149,37 @@ def _reserve(
             ).one_or_none()
             assert eligible == (session_id, expected_session_version, turn_id, "IN_PROGRESS")
     return turn_id
+
+
+def _seed_active_execution(factory: sessionmaker) -> tuple[UUID, UUID, object, object]:
+    user_id, session_id = _seed_owner_and_session(factory)
+    turn_id = _reserve(
+        factory,
+        user_id=user_id,
+        message="protected cart mutation",
+        session_id=session_id,
+    )
+    with factory() as db:
+        claim_conversation_session_turn(
+            db,
+            user_id=user_id,
+            session_id=session_id,
+            turn_id=turn_id,
+            expected_session_version=1,
+        )
+    with factory() as db:
+        identity = activate_conversation_execution_fence(
+            db,
+            user_id=user_id,
+            turn_id=turn_id,
+            expected_session_version=1,
+        )
+    with factory() as db:
+        token = issue_execution_grant(
+            db, identity=identity, settings=_CART_GRANT_SETTINGS
+        )
+    claims = verify_execution_grant(token, settings=_CART_GRANT_SETTINGS)
+    return user_id, turn_id, identity, claims
 
 
 def _postgres_connection_identity(db: Session) -> dict[str, object]:
@@ -1198,3 +1254,196 @@ def test_postgres_fence_transitions_handle_nullable_session_id(
             generation=identity.generation,
             session_id=session_id,
         )
+
+
+def test_postgres_cart_write_then_revocation_serializes_mutation_first(
+    postgres_chat_db, monkeypatch
+):
+    engine, factory = postgres_chat_db
+    user_id, turn_id, identity, claims = _seed_active_execution(factory)
+    mutation_authorized = Event()
+    allow_mutation_commit = Event()
+    revocation_attempted_session_lock = Event()
+    original_serialize = turn_service._serialize_session_fence_operations
+    connection_ids: set[int] = set()
+    ids_lock = Lock()
+
+    def signal_revocation_lock(db, **kwargs):
+        revocation_attempted_session_lock.set()
+        return original_serialize(db, **kwargs)
+
+    monkeypatch.setattr(
+        turn_service,
+        "_serialize_session_fence_operations",
+        signal_revocation_lock,
+    )
+
+    def mutate_worker():
+        with _fresh_worker_session(engine)() as (db, connection_id, _connection):
+            with ids_lock:
+                connection_ids.add(connection_id)
+            db.begin()
+            authorize_cart_mutation_in_transaction(db, user_id=user_id, claims=claims)
+            mutation_authorized.set()
+            if not allow_mutation_commit.wait(timeout=8):
+                raise AssertionError("cart mutation barrier timed out")
+            db.add(Cart(user_id=user_id, status="active"))
+            db.commit()
+
+    def revoke_worker():
+        with _fresh_worker_session(engine)() as (db, connection_id, _connection):
+            with ids_lock:
+                connection_ids.add(connection_id)
+            mark_conversation_turn_uncertain_and_revoke_fence(
+                db,
+                user_id=user_id,
+                turn_id=turn_id,
+                execution_identity=identity,
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        mutation = pool.submit(mutate_worker)
+        assert mutation_authorized.wait(timeout=8)
+        revocation = pool.submit(revoke_worker)
+        assert revocation_attempted_session_lock.wait(timeout=8)
+        allow_mutation_commit.set()
+        mutation.result(timeout=12)
+        revocation.result(timeout=12)
+
+    assert len(connection_ids) == 2
+    with factory() as db:
+        turn = db.get(ConversationTurn, turn_id)
+        fence = db.scalar(select(ConversationExecutionFence).where(
+            ConversationExecutionFence.turn_id == turn_id
+        ))
+        assert turn is not None and turn.status == "UNCERTAIN"
+        assert fence is not None and fence.state == "REVOKED"
+        assert db.scalar(select(Cart.id).where(Cart.user_id == user_id)) is not None
+
+
+def test_postgres_revocation_then_cart_write_rejects_mutation(
+    postgres_chat_db, monkeypatch
+):
+    engine, factory = postgres_chat_db
+    user_id, turn_id, identity, claims = _seed_active_execution(factory)
+    revocation_holds_session = Event()
+    allow_revocation_commit = Event()
+    cart_guard_attempted = Event()
+    mutation_authorized = Event()
+    original_transition = turn_service._transition_execution_fence
+    connection_ids: set[int] = set()
+    ids_lock = Lock()
+    backend_pids: dict[str, int] = {}
+
+    def hold_before_fence_transition(db, **kwargs):
+        # The turn is UNCERTAIN and the session serialization row is held here.
+        with ids_lock:
+            backend_pids["revocation"] = db.scalar(text("SELECT pg_backend_pid()"))
+        revocation_holds_session.set()
+        if not allow_revocation_commit.wait(timeout=8):
+            raise AssertionError("revocation barrier timed out")
+        return original_transition(db, **kwargs)
+
+    monkeypatch.setattr(turn_service, "_transition_execution_fence", hold_before_fence_transition)
+
+    def revoke_worker():
+        with _fresh_worker_session(engine)() as (db, connection_id, _connection):
+            with ids_lock:
+                connection_ids.add(connection_id)
+            mark_conversation_turn_uncertain_and_revoke_fence(
+                db,
+                user_id=user_id,
+                turn_id=turn_id,
+                execution_identity=identity,
+            )
+
+    def mutate_worker():
+        with _fresh_worker_session(engine)() as (db, connection_id, _connection):
+            with ids_lock:
+                connection_ids.add(connection_id)
+            db.begin()
+            with ids_lock:
+                backend_pids["mutation"] = db.scalar(text("SELECT pg_backend_pid()"))
+            original_scalar = db.scalar
+
+            def signal_session_lock(statement, *args, **kwargs):
+                # For a session-scoped grant, the guard's first scalar query is
+                # SELECT session.execution_generation ... FOR UPDATE. Signal at
+                # this pre-execution boundary: the call may now block on the
+                # lock held by revocation, before any later guard hook can run.
+                cart_guard_attempted.set()
+                return original_scalar(statement, *args, **kwargs)
+
+            db.scalar = signal_session_lock
+            authorize_cart_mutation_in_transaction(db, user_id=user_id, claims=claims)
+            mutation_authorized.set()
+            db.add(Cart(user_id=user_id, status="active"))
+            db.commit()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        revocation = pool.submit(revoke_worker)
+        revocation_ready = revocation_holds_session.wait(timeout=8)
+        mutation = pool.submit(mutate_worker)
+        guard_attempted = cart_guard_attempted.wait(timeout=8)
+        postgres_waits: list[dict[str, object]] = []
+        if not guard_attempted or not revocation_ready:
+            # Inspect while the controlled revocation barrier is still held so
+            # pg_stat_activity can show a real row-lock wait if one exists.
+            with factory() as observer:
+                for pid in backend_pids.values():
+                    row = observer.execute(text(
+                        "SELECT pid, state, wait_event_type, wait_event "
+                        "FROM pg_stat_activity WHERE pid=:pid"
+                    ), {"pid": pid}).mappings().one_or_none()
+                    if row is not None:
+                        postgres_waits.append(dict(row))
+        # Always release the controlled revocation barrier before collecting
+        # either Future so a broken worker cannot strand the other thread.
+        allow_revocation_commit.set()
+        worker_errors: dict[str, str] = {}
+        worker_results: dict[str, object] = {}
+        for name, future in (("revocation", revocation), ("mutation", mutation)):
+            try:
+                worker_results[name] = future.result(timeout=12)
+            except BaseException as exc:
+                worker_errors[name] = f"{type(exc).__name__}: {exc}"
+
+        assert revocation_ready, (
+            "revocation did not reach its held session-lock boundary; "
+            f"events={{'revocation_holds_session': {revocation_holds_session.is_set()}, "
+            f"'allow_revocation_commit': {allow_revocation_commit.is_set()}, "
+            f"'cart_guard_attempted': {cart_guard_attempted.is_set()}, "
+            f"'mutation_authorized': {mutation_authorized.is_set()}}}; "
+            f"backend_pids={backend_pids}; pg_waits={postgres_waits}; "
+            f"worker_errors={worker_errors}"
+        )
+        assert guard_attempted, (
+            "cart worker did not reach the pre-lock Session.scalar boundary; "
+            f"events={{'revocation_holds_session': {revocation_holds_session.is_set()}, "
+            f"'allow_revocation_commit': {allow_revocation_commit.is_set()}, "
+            f"'cart_guard_attempted': {cart_guard_attempted.is_set()}, "
+            f"'mutation_authorized': {mutation_authorized.is_set()}}}; "
+            f"backend_pids={backend_pids}; pg_waits={postgres_waits}; "
+            f"worker_errors={worker_errors}"
+        )
+        assert "revocation" not in worker_errors, worker_errors
+        assert isinstance(worker_errors.get("mutation"), str) and (
+            "CartExecutionGrantDenied" in worker_errors["mutation"]
+        ), worker_errors
+        assert not mutation_authorized.is_set()
+
+    assert len(connection_ids) == 2
+    with factory() as db:
+        turn = db.get(ConversationTurn, turn_id)
+        session = db.get(ConversationSession, identity.session_id)
+        claim = db.get(ConversationSessionTurnClaim, identity.session_id)
+        fence = db.scalar(select(ConversationExecutionFence).where(
+            ConversationExecutionFence.turn_id == turn_id
+        ))
+        assert turn is not None and turn.status == "UNCERTAIN"
+        assert session is not None and session.version == 1
+        assert session.execution_generation == identity.generation
+        assert claim is not None and claim.active_turn_id == turn_id
+        assert fence is not None and fence.state == "REVOKED"
+        assert db.scalar(select(Cart.id).where(Cart.user_id == user_id)) is None
+        assert db.scalar(select(CartItem.id)) is None

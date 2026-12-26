@@ -57,6 +57,7 @@ class CommerceAPIClient:
         path: str,
         *,
         authorization: str | None,
+        execution_grant: str | None = None,
         params: Mapping[str, Any] | None = None,
         json: Any = None,
     ) -> httpx2.Response:
@@ -74,10 +75,19 @@ class CommerceAPIClient:
             transport=self._transport,
             follow_redirects=False,
         ) as client:
+            headers = {"Authorization": bearer}
+            if execution_grant is not None:
+                if (
+                    not isinstance(execution_grant, str)
+                    or not execution_grant
+                    or any(character.isspace() for character in execution_grant)
+                ):
+                    raise ValueError("Execution authorization is invalid")
+                headers["X-Twiggy-Execution-Grant"] = execution_grant
             return await client.request(
                 method,
                 f"{self._base_url}{path}",
-                headers={"Authorization": bearer},
+                headers=headers,
                 params=params,
                 json=json,
             )

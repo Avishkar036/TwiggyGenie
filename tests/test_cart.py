@@ -1,21 +1,55 @@
 """Tests for authenticated cart management."""
 
 from decimal import Decimal
-from uuid import UUID
+import hashlib
+import json
+from pathlib import Path
+from uuid import UUID, uuid4
 
+import jwt
 import pytest
+import httpx2
 from fastapi.testclient import TestClient
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 from pydantic import SecretStr
 
 from backend.app.auth import create_access_token, get_auth_settings
 from backend.app.config import Settings
 from backend.app.database import create_database_engine, create_session_factory, get_db
 from backend.app.main import app
-from backend.app.models import Base, Cart, CartItem, DietaryProfile, Dish, Restaurant, User
+from backend.app.models import (
+    Base,
+    Cart,
+    CartItem,
+    ConversationExecutionFence,
+    ConversationSessionTurnClaim,
+    ConversationSession,
+    ConversationTurn,
+    DietaryProfile,
+    Dish,
+    Restaurant,
+    User,
+)
+from mcp_server.commerce_client import CommerceAPIClient
+from mcp_server.server import create_app as create_mcp_app
+import mcp_server.server as mcp_server_module
+from backend.app.services.conversation_turns import (
+    activate_conversation_execution_fence,
+    claim_conversation_session_turn,
+)
+from backend.app.services.execution_grants import issue_execution_grant
 
+_GRANT_TEST_DIR = Path(__file__).parent / "fixtures" / "execution_grant_test_keys"
+_GRANT_PRIVATE = (_GRANT_TEST_DIR / "signer_a_private.pem").read_text(encoding="ascii")
+_GRANT_PUBLIC = (_GRANT_TEST_DIR / "signer_a_public.pem").read_text(encoding="ascii")
+_GRANT_KID = "cart-test-signer"
 TEST_SETTINGS = Settings(
     _env_file=None,
     jwt_secret_key=SecretStr("cart-api-test-secret-32-bytes-minimum-value!"),
+    execution_grant_private_key=SecretStr(_GRANT_PRIVATE),
+    execution_grant_active_kid=_GRANT_KID,
+    execution_grant_public_keys={_GRANT_KID: _GRANT_PUBLIC},
 )
 
 
@@ -80,10 +114,51 @@ def cart_api():
 
     app.dependency_overrides[get_db] = override_db
     app.dependency_overrides[get_auth_settings] = lambda: TEST_SETTINGS
-    headers = [
-        {"Authorization": f"Bearer {create_access_token(user.id, TEST_SETTINGS)}"}
-        for user in (first_user, second_user)
-    ]
+    headers = []
+    for user in (first_user, second_user):
+        with session_factory.begin() as session:
+            conversation = ConversationSession(
+                user_id=user.id, conversation_state={"messages": []}
+            )
+            session.add(conversation)
+            session.flush()
+            turn = ConversationTurn(
+                user_id=user.id,
+                session_id=conversation.id,
+                idempotency_key=uuid4(),
+                request_fingerprint=hashlib.sha256(str(uuid4()).encode()).hexdigest(),
+            )
+            session.add(turn)
+            session.flush()
+            conversation_id = conversation.id
+            turn_id = turn.id
+            session_version = conversation.version
+
+        with session_factory() as session:
+            claim_conversation_session_turn(
+                session,
+                user_id=user.id,
+                session_id=conversation_id,
+                turn_id=turn_id,
+                expected_session_version=session_version,
+            )
+        with session_factory() as session:
+            identity = activate_conversation_execution_fence(
+                session,
+                user_id=user.id,
+                turn_id=turn_id,
+                expected_session_version=session_version,
+            )
+        with session_factory() as session:
+            grant = issue_execution_grant(
+                session, identity=identity, settings=TEST_SETTINGS
+            )
+        headers.append(
+            {
+                "Authorization": f"Bearer {create_access_token(user.id, TEST_SETTINGS)}",
+                "X-Twiggy-Execution-Grant": grant,
+            }
+        )
     try:
         with TestClient(app) as client:
             yield client, session_factory, headers
@@ -137,6 +212,243 @@ def test_add_uses_catalog_price_and_duplicate_increments_quantity(cart_api) -> N
     assert duplicate.status_code == 200
     assert duplicate.json()["items"][0]["quantity"] == 5
     assert duplicate.json()["subtotal"] == "627.50"
+
+
+def test_add_to_cart_requires_active_execution_grant_and_rejects_identity_mismatch(cart_api) -> None:
+    client, session_factory, (owner_headers, other_headers) = cart_api
+    no_grant_headers = {"Authorization": owner_headers["Authorization"]}
+
+    missing = client.post(
+        "/api/cart/items",
+        json={"dish_id": "D0001", "quantity": 1},
+        headers=no_grant_headers,
+    )
+    cross_user = client.post(
+        "/api/cart/items",
+        json={"dish_id": "D0001", "quantity": 1},
+        headers={
+            "Authorization": owner_headers["Authorization"],
+            "X-Twiggy-Execution-Grant": other_headers["X-Twiggy-Execution-Grant"],
+        },
+    )
+
+    assert missing.status_code == 403
+    assert cross_user.status_code == 403
+    with session_factory() as session:
+        assert session.query(Cart).count() == 0
+        assert session.query(CartItem).count() == 0
+
+
+def test_malformed_cart_request_cannot_select_legacy_authorization_mode(cart_api) -> None:
+    client, session_factory, (headers, _) = cart_api
+    response = client.post(
+        "/api/cart/items",
+        json={"dish_id": "D0001", "quantity": 1, "legacy": True},
+        headers={"Authorization": headers["Authorization"]},
+    )
+    assert response.status_code == 422
+    with session_factory() as session:
+        assert session.query(Cart).count() == 0
+
+
+@pytest.mark.parametrize("grant_change", ["wrong-turn", "wrong-generation", "expired", "wrong-audience", "unknown-kid"])
+def test_cart_mutation_rejects_mismatched_or_invalid_signed_grant(
+    cart_api, grant_change: str
+) -> None:
+    client, session_factory, (headers, _) = cart_api
+    token = headers["X-Twiggy-Execution-Grant"]
+    payload = jwt.decode(token, options={"verify_signature": False}, algorithms=["RS256"])
+    header = {"typ": "JWT", "kid": _GRANT_KID}
+    if grant_change == "wrong-turn":
+        wrong_turn = str(uuid4())
+        payload["turn_id"] = wrong_turn
+        payload["scope"]["id"] = wrong_turn
+    elif grant_change == "wrong-generation":
+        payload["generation"] += 1
+    elif grant_change == "expired":
+        payload["iat"] -= 300
+        payload["exp"] = payload["iat"] + 120
+    elif grant_change == "wrong-audience":
+        payload["aud"] = "wrong-commerce-service"
+    elif grant_change == "unknown-kid":
+        header["kid"] = "unknown-cart-verifier"
+    invalid = jwt.encode(payload, _GRANT_PRIVATE, algorithm="RS256", headers=header)
+
+    response = client.post(
+        "/api/cart/items",
+        json={"dish_id": "D0001", "quantity": 1},
+        headers={**headers, "X-Twiggy-Execution-Grant": invalid},
+    )
+    assert response.status_code == 403
+    with session_factory() as session:
+        assert session.query(Cart).count() == 0
+        assert session.query(CartItem).count() == 0
+
+
+@pytest.mark.parametrize("terminal_state", ["REVOKED", "FINISHED"])
+def test_cart_mutation_rejects_terminal_execution_fence(cart_api, terminal_state: str) -> None:
+    client, session_factory, (headers, _) = cart_api
+    from backend.app.services.execution_grants import verify_execution_grant
+
+    claims = verify_execution_grant(
+        headers["X-Twiggy-Execution-Grant"], settings=TEST_SETTINGS
+    )
+    with session_factory.begin() as session:
+        fence = session.get(ConversationExecutionFence, claims.execution_id)
+        assert fence is not None
+        fence.state = terminal_state
+
+    response = client.post(
+        "/api/cart/items",
+        json={"dish_id": "D0001", "quantity": 1},
+        headers=headers,
+    )
+    assert response.status_code == 403
+    with session_factory() as session:
+        assert session.query(Cart).count() == 0
+        assert session.query(CartItem).count() == 0
+
+
+def test_cart_mutation_requires_exact_active_session_claim(cart_api) -> None:
+    client, session_factory, (headers, _) = cart_api
+    from backend.app.services.execution_grants import verify_execution_grant
+
+    claims = verify_execution_grant(
+        headers["X-Twiggy-Execution-Grant"], settings=TEST_SETTINGS
+    )
+    assert claims.session_id is not None
+    with session_factory.begin() as session:
+        claim = session.get(ConversationSessionTurnClaim, claims.session_id)
+        assert claim is not None and claim.active_turn_id == claims.turn_id
+        session.delete(claim)
+
+    response = client.post(
+        "/api/cart/items",
+        json={"dish_id": "D0001", "quantity": 1},
+        headers=headers,
+    )
+    assert response.status_code == 403
+    with session_factory() as session:
+        assert session.query(Cart).count() == 0
+        assert session.query(CartItem).count() == 0
+
+
+def test_get_cart_requires_grant_only_when_it_would_create_a_cart(cart_api) -> None:
+    client, session_factory, (headers, _) = cart_api
+    no_grant_headers = {"Authorization": headers["Authorization"]}
+
+    blocked_create = client.get("/api/cart", headers=no_grant_headers)
+    assert blocked_create.status_code == 403
+    with session_factory() as session:
+        assert session.query(Cart).count() == 0
+
+    created = client.get("/api/cart", headers=headers)
+    assert created.status_code == 200
+    assert created.json()["items"] == []
+    # Reading an already existing cart remains a legacy read-only operation.
+    existing_read = client.get("/api/cart", headers=no_grant_headers)
+    assert existing_read.status_code == 200
+    assert existing_read.json()["id"] == created.json()["id"]
+    with session_factory() as session:
+        assert session.query(Cart).count() == 1
+
+
+def test_cart_mutation_commit_failure_rolls_back_all_rows(cart_api, monkeypatch) -> None:
+    from backend.app.routers import cart as cart_router
+
+    client, session_factory, (headers, _) = cart_api
+
+    def fail_commit(_db):
+        raise RuntimeError("injected cart commit failure")
+
+    monkeypatch.setattr(cart_router, "_commit_cart_write", fail_commit)
+    with pytest.raises(RuntimeError, match="injected cart commit failure"):
+        client.post(
+            "/api/cart/items",
+            json={"dish_id": "D0001", "quantity": 1},
+            headers=headers,
+        )
+    with session_factory() as session:
+        assert session.query(Cart).count() == 0
+        assert session.query(CartItem).count() == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("include_grant", [True, False])
+async def test_mcp_add_to_cart_reaches_real_commerce_enforcement_boundary(
+    cart_api, monkeypatch, include_grant: bool
+) -> None:
+    client, session_factory, (headers, _) = cart_api
+    monkeypatch.setenv("COMMERCE_API_BASE_URL", "http://commerce.test")
+    monkeypatch.setenv("EXECUTION_GRANT_ACTIVE_KID", _GRANT_KID)
+    monkeypatch.setenv(
+        "EXECUTION_GRANT_PUBLIC_KEYS", json.dumps({_GRANT_KID: _GRANT_PUBLIC})
+    )
+    monkeypatch.delenv("EXECUTION_GRANT_RETIRED_AT", raising=False)
+    monkeypatch.setenv("EXECUTION_GRANT_LIFETIME_SECONDS", "120")
+    commerce_transport = httpx2.ASGITransport(app=app)
+    monkeypatch.setattr(
+        mcp_server_module,
+        "get_commerce_client",
+        lambda: CommerceAPIClient("http://commerce.test", transport=commerce_transport),
+    )
+
+    mcp_app = create_mcp_app()
+    mcp_transport = httpx2.ASGITransport(app=mcp_app)
+    request_headers = {"Authorization": headers["Authorization"]}
+    if include_grant:
+        request_headers["X-Twiggy-Execution-Grant"] = headers["X-Twiggy-Execution-Grant"]
+    async with mcp_app.router.lifespan_context(mcp_app):
+        async with httpx2.AsyncClient(
+            transport=mcp_transport,
+            base_url="http://127.0.0.1:8001",
+            headers=request_headers,
+            timeout=10,
+        ) as http_client:
+            async with streamable_http_client(
+                "http://127.0.0.1:8001/mcp",
+                http_client=http_client,
+                terminate_on_close=False,
+            ) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as mcp_session:
+                    await mcp_session.initialize()
+                    result = await mcp_session.call_tool(
+                        "add_to_cart", {"dish_id": "D0001", "quantity": 1}
+                    )
+
+    assert result.is_error is (not include_grant)
+    with session_factory() as db:
+        cart_count = db.query(Cart).count()
+        item_count = db.query(CartItem).count()
+        assert cart_count == (1 if include_grant else 0)
+        assert item_count == (1 if include_grant else 0)
+
+
+def test_get_cart_fence_lock_precedes_user_lock_when_creating(cart_api, monkeypatch) -> None:
+    from backend.app.routers import cart as cart_router
+
+    client, _, (headers, _) = cart_api
+    events = []
+    original_authorize = cart_router.authorize_cart_mutation_in_transaction
+    original_lock_user = cart_router._lock_user
+
+    def observe_authorize(*args, **kwargs):
+        events.append("fence")
+        return original_authorize(*args, **kwargs)
+
+    def observe_user_lock(*args, **kwargs):
+        events.append("user")
+        return original_lock_user(*args, **kwargs)
+
+    monkeypatch.setattr(
+        cart_router, "authorize_cart_mutation_in_transaction", observe_authorize
+    )
+    monkeypatch.setattr(cart_router, "_lock_user", observe_user_lock)
+
+    response = client.get("/api/cart", headers=headers)
+
+    assert response.status_code == 200
+    assert events == ["fence", "user"]
 
 
 def test_add_rejects_missing_dish_and_mixed_restaurant(cart_api) -> None:

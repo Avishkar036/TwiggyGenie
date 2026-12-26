@@ -2,7 +2,9 @@
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from uuid import UUID
+import hashlib
+from pathlib import Path
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -18,6 +20,8 @@ from backend.app.main import app
 from backend.app.models import (
     Base,
     Cart,
+    ConversationSession,
+    ConversationTurn,
     DietaryProfile,
     Dish,
     Order,
@@ -26,10 +30,23 @@ from backend.app.models import (
     User,
 )
 from backend.app.services.order_confirmations import cart_snapshot_hash, consume_confirmation
+from backend.app.services.conversation_turns import (
+    activate_conversation_execution_fence,
+    claim_conversation_session_turn,
+)
+from backend.app.services.execution_grants import issue_execution_grant
+
+_GRANT_KEY_DIR = Path(__file__).parent / "fixtures" / "execution_grant_test_keys"
+_GRANT_PRIVATE = (_GRANT_KEY_DIR / "signer_a_private.pem").read_text(encoding="ascii")
+_GRANT_PUBLIC = (_GRANT_KEY_DIR / "signer_a_public.pem").read_text(encoding="ascii")
+_GRANT_KID = "order-test-signer"
 
 TEST_SETTINGS = Settings(
     _env_file=None,
     jwt_secret_key=SecretStr("order-preview-test-secret-32-bytes-minimum!"),
+    execution_grant_private_key=SecretStr(_GRANT_PRIVATE),
+    execution_grant_active_kid=_GRANT_KID,
+    execution_grant_public_keys={_GRANT_KID: _GRANT_PUBLIC},
 )
 
 
@@ -65,10 +82,50 @@ def order_api():
 
     app.dependency_overrides[get_db] = override_db
     app.dependency_overrides[get_auth_settings] = lambda: TEST_SETTINGS
-    headers = [
-        {"Authorization": f"Bearer {create_access_token(user.id, TEST_SETTINGS)}"}
-        for user in users
-    ]
+    headers = []
+    for user in users:
+        with session_factory.begin() as session:
+            conversation = ConversationSession(
+                user_id=user.id, conversation_state={"messages": []}
+            )
+            session.add(conversation)
+            session.flush()
+            turn = ConversationTurn(
+                user_id=user.id,
+                session_id=conversation.id,
+                idempotency_key=uuid4(),
+                request_fingerprint=hashlib.sha256(str(uuid4()).encode()).hexdigest(),
+            )
+            session.add(turn)
+            session.flush()
+            session_id, turn_id = conversation.id, turn.id
+            session_version = conversation.version
+
+        with session_factory() as session:
+            claim_conversation_session_turn(
+                session,
+                user_id=user.id,
+                session_id=session_id,
+                turn_id=turn_id,
+                expected_session_version=session_version,
+            )
+        with session_factory() as session:
+            identity = activate_conversation_execution_fence(
+                session,
+                user_id=user.id,
+                turn_id=turn_id,
+                expected_session_version=session_version,
+            )
+        with session_factory() as session:
+            grant = issue_execution_grant(
+                session, identity=identity, settings=TEST_SETTINGS
+            )
+        headers.append(
+            {
+                "Authorization": f"Bearer {create_access_token(user.id, TEST_SETTINGS)}",
+                "X-Twiggy-Execution-Grant": grant,
+            }
+        )
     try:
         with TestClient(app, raise_server_exceptions=False) as client:
             yield client, session_factory, headers

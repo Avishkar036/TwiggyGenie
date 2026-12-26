@@ -176,11 +176,48 @@ async def test_mcp_verifies_signed_grant_but_forwards_only_customer_auth(monkeyp
     assert len(commerce_calls) == 1
     method, path, kwargs = commerce_calls[0]
     assert method == "GET" and path == "/api/restaurants"
-    assert kwargs == {"authorization": "Bearer customer-auth-stays-separate", "params": {
-        "skip": 0, "limit": 20,
-    }}
+    assert kwargs == {
+        "authorization": "Bearer customer-auth-stays-separate",
+        "execution_grant": grant,
+        "params": {"skip": 0, "limit": 20},
+    }
     assert grant not in repr(result)
     assert grant not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_commerce_client_forwards_grant_only_as_dedicated_non_redirecting_header():
+    grant = "test-commerce-grant-sentinel"
+    requests = []
+
+    async def commerce_handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(
+            307,
+            headers={"Location": "https://third-party.example/api/cart/items"},
+            request=request,
+        )
+
+    client = CommerceAPIClient(
+        "https://commerce.internal",
+        transport=httpx2.MockTransport(commerce_handler),
+    )
+    response = await client.request(
+        "POST",
+        "/api/cart/items",
+        authorization="Bearer customer-auth-sentinel",
+        execution_grant=grant,
+        json={"dish_id": "D0001", "quantity": 1},
+    )
+
+    assert response.status_code == 307
+    assert len(requests) == 1
+    request = requests[0]
+    assert request.url.host == "commerce.internal"
+    assert request.headers["authorization"] == "Bearer customer-auth-sentinel"
+    assert request.headers[_GRANT_HEADER.lower()] == grant
+    assert grant not in str(request.url)
+    assert grant.encode() not in request.content
 
 
 @pytest.mark.anyio

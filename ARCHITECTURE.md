@@ -325,33 +325,66 @@ configured with `EXECUTION_GRANT_ACTIVE_KID`, the public-only
 `EXECUTION_GRANT_PUBLIC_KEYS` registry, and optional `EXECUTION_GRANT_RETIRED_AT`
 metadata. The MCP process does not receive the private signing key. A valid
 signature authenticates the backend grant issuer; it does not authenticate the
-customer and does not replace the customer's bearer. Grant validation is an
-MCP request admission check only: the MCP server does not query the live fence,
-and Commerce does not receive or check this header.
+customer and does not replace the customer's bearer. MCP validation is an
+admission check and does not query the live fence. Phase 5D.5A forwards the
+grant separately to Commerce, where the protected cart-write paths also verify
+the current persisted fence inside the mutation transaction. The current
+Commerce routes are part of the same backend process; a future separately
+deployed Commerce service must receive only the trusted public-key registry.
 
 For compatibility, MCP requests with no execution-grant header retain the
-pre-Phase-5D.4 behavior. The chat route always supplies a grant and fails closed
-before graph invocation if it cannot issue one. Grantless direct MCP callers
-and direct Commerce API callers remain legacy paths without execution-fence
-propagation. A valid or previously issued grant therefore does not make cart,
-preview, placement, cancellation, tracking, or other Commerce operations
-revocation-safe. Commerce must later validate the exact user/turn/session/
-generation and current ACTIVE fence atomically at each local side-effect
-boundary. Until that separate milestone, this propagation must not be treated
-as mutation authorization or end-to-end revocation enforcement. Deployments
-must protect the MCP transport with TLS and network controls and keep service
-clocks synchronized; the signed grant is a short-lived bearer credential.
+pre-Phase-5D.4 behavior, and the chat route always supplies a grant or fails
+closed before graph invocation. Commerce rejects grantless requests for the
+protected `POST /api/cart/items` write and for `GET /api/cart` when that request
+would create a cart; a grantless request cannot select a legacy mode for those
+operations. Other direct Commerce operations remain legacy paths until their
+own boundaries are protected. A valid or previously issued grant therefore
+does not make every cart or order operation revocation-safe. Deployments must
+protect the MCP transport with TLS and network controls and keep service clocks
+synchronized; the signed grant is a short-lived bearer credential.
 
-Later enforcement must cover every authenticated path that can trigger a local
-Commerce write: MCP calls and direct Commerce API calls to cart mutation
-(`add_to_cart`), `GET /api/cart` when it creates a missing cart, and
-`POST /api/orders/preview` when it creates an order confirmation. The check must be
-performed at the Commerce side-effect boundary in the same database transaction as
-the local write; a separate check in the chat route or MCP server would have a
-time-of-check/time-of-use race. Existing direct Commerce API behavior is intentionally
-unchanged, so compatibility and policy for calls without an execution fence must be
-decided before enforcement is enabled. Any external non-database side effect would
-need its own idempotency/fencing protocol because it cannot share this transaction.
+### Phase 5D.5A Commerce cart enforcement
+
+The MCP server forwards a verified execution grant to the configured Commerce
+base URL only in the dedicated `X-Twiggy-Execution-Grant` header. Customer
+`Authorization` remains separate. The Commerce client does not follow
+redirects. Commerce verifies the RS256 grant again using its own public-key-only
+registry, then binds the grant user to the authenticated customer. The request
+body cannot select a legacy or grantless mode.
+
+`POST /api/cart/items` requires a grant and checks the exact user, turn,
+session/scope, generation, started turn, active session claim where applicable,
+and ACTIVE fence in the same database transaction that creates or changes the
+cart. `GET /api/cart` remains a read when the cart already exists; if it would
+create an empty cart, it requires the same current-fence authorization in that
+creation transaction. A lock failure or stale/revoked/finished fence fails
+closed. PostgreSQL locks the session (or turn for turn-scoped grants), turn, and
+fence in the lifecycle lock order. SQLite obtains a write reservation with a
+conditional no-op update before reading fence state. Thus a mutation that gets
+the serialization point first commits before revocation; if revocation gets it
+first, the mutation sees a terminal turn/fence and writes nothing. No such
+transaction is held across model or MCP network work.
+
+This is a deliberately narrow first Commerce boundary. Direct `PATCH` and
+`DELETE` cart-item routes, order preview/confirmation, placement, cancellation,
+tracking, and other Commerce operations do not yet perform this fence check;
+some are not executable by chat, but remain separate authenticated legacy API
+paths. Grantless MCP requests are still accepted for compatibility, while the
+protected add/cart-create operations reject them at Commerce. A valid grant
+only authorizes these protected writes while its exact durable fence and turn
+remain active; signature validation at MCP admission alone does not provide
+that guarantee. Broader Commerce enforcement and PostgreSQL live concurrency
+verification for the new cart boundary are still required before treating all
+Commerce operations as execution-fenced.
+
+Remaining enforcement must cover every other authenticated path that can trigger
+a local Commerce write, including cart-item `PATCH`/`DELETE`, order preview and
+confirmation, placement, cancellation, and any state-changing tracking behavior.
+Each check must run at the Commerce side-effect boundary in the same database
+transaction as its local write; checking only in the chat route or MCP server
+would leave a time-of-check/time-of-use race. Any external non-database side
+effect needs its own idempotency/fencing protocol because it cannot share this
+transaction.
 
 ## Phase 6A frontend foundation
 
