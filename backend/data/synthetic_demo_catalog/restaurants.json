@@ -1,0 +1,41 @@
+[
+  {
+    "id": "R901",
+    "name": "Fictional Sprout Kitchen",
+    "city": "Pune",
+    "cuisine": "Synthetic Indian",
+    "description": "SYNTHETIC DEMO DATA — fictional restaurant for local testing.",
+    "lat": "18.520400",
+    "lng": "73.856700",
+    "rating": "4.5",
+    "open_hours": "10:00-22:00",
+    "is_open": true,
+    "price_band": 2
+  },
+  {
+    "id": "R902",
+    "name": "Imaginary Tiffin Workshop",
+    "city": "Pune",
+    "cuisine": "Synthetic South Indian",
+    "description": "SYNTHETIC DEMO DATA — fictional restaurant, currently marked closed.",
+    "lat": "18.531000",
+    "lng": "73.844000",
+    "rating": "4.0",
+    "open_hours": "11:00-21:00",
+    "is_open": false,
+    "price_band": 1
+  },
+  {
+    "id": "R903",
+    "name": "Made-Up Coastal Table",
+    "city": "Bengaluru",
+    "cuisine": "Synthetic Coastal",
+    "description": "SYNTHETIC DEMO DATA — fictional restaurant for city-filter testing.",
+    "lat": "12.971600",
+    "lng": "77.594600",
+    "rating": "3.8",
+    "open_hours": "09:00-20:00",
+    "is_open": true,
+    "price_band": 3
+  }
+]

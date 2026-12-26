@@ -201,6 +201,15 @@ async def chat(
         }}
         if validated_city:
             invocation_config["configurable"]["trusted_profile_city"] = validated_city
+        # Coordinates are read only from the authenticated, validated profile.
+        # The graph passes them to the preview tool after its guard and removes
+        # them from persisted/assistant-visible tool summaries.
+        if (profile is not None and profile.delivery_latitude is not None
+                and profile.delivery_longitude is not None):
+            invocation_config["configurable"]["trusted_delivery_location"] = {
+                "latitude": str(profile.delivery_latitude),
+                "longitude": str(profile.delivery_longitude),
+            }
 
         if body.session_id is None:
             state: dict[str, Any] = {"messages": []}

@@ -85,6 +85,11 @@ async def test_discovery_menu_and_cart_tools_remain_executable(monkeypatch):
         "description": "menu text", "lat": "13.1", "lng": "77.2", "rating": "4.5",
         "open_hours": "10-22", "is_open": True, "price_band": 2,
     }
+    menu_dish = {
+        "id": "D0001", "restaurant_id": "R001", "name": "Paneer Tikka", "veg_type": "veg",
+        "jain_friendly": True, "spice_level": 1, "allergens": [], "price": "210.00",
+        "prep_minutes": 15, "rating": "4.5",
+    }
     cart_response = {
         "id": str(uuid4()), "user_id": str(uuid4()), "restaurant_id": None,
         "status": "active", "version": 1, "items": [],
@@ -95,7 +100,9 @@ async def test_discovery_menu_and_cart_tools_remain_executable(monkeypatch):
     async def fake_call(url, token, name, arguments):
         calls.append((token, name, arguments))
         if name == "get_menu":
-            return SimpleNamespace(is_error=False, structured_content={"restaurant": restaurant, "dishes": []}, content=[])
+            return SimpleNamespace(is_error=False, structured_content={"restaurant": restaurant, "dishes": [menu_dish]}, content=[])
+        if name == "search_restaurants":
+            return SimpleNamespace(is_error=False, structured_content=[restaurant], content=[])
         if name in {"view_cart", "add_to_cart"}:
             return SimpleNamespace(is_error=False, structured_content=cart_response, content=[])
         return SimpleNamespace(is_error=False, structured_content=[], content=[])
@@ -115,12 +122,15 @@ async def test_discovery_menu_and_cart_tools_remain_executable(monkeypatch):
         AIMessage(content="Discovery and cart tools completed."),
     ])
     result = await create_agent_graph(model=model).ainvoke(
-        {"messages": [HumanMessage(content="Find food in Bengaluru")]},
+        {"messages": [HumanMessage(content="Find food in Bengaluru and please add Paneer Tikka")]},
         config={"configurable": {
             "mcp_url": "http://localhost:8001/mcp", "authorization": "Bearer chat-allowed",
             "trusted_selected_dish_ids": ["D0001"],
         }},
     )
+    from agent.graph import _menu_evidence, _selected_catalog_dishes
+    assert _menu_evidence(result) == [{"id": "D0001", "name": "Paneer Tikka", "city": "Bengaluru", "restaurant_id": "R001"}], repr(result["messages"])
+    assert _selected_catalog_dishes(result, "Bengaluru") == frozenset({"D0001"}), repr(result["messages"])
     assert [name for _token, name, _args in calls] == [
         "search_restaurants", "get_menu", "view_cart", "add_to_cart"
     ]
@@ -152,14 +162,15 @@ async def test_concurrent_graph_invocations_isolate_authentication(monkeypatch):
             if any(isinstance(message, ToolMessage) for message in messages):
                 return AIMessage(content=messages[-1].content)
             human = next(message.content for message in messages if isinstance(message, HumanMessage))
-            call_id = "a" if human == "alpha" else "b"
+            call_id = "a" if "alpha" in human else "b"
             return AIMessage(content="", tool_calls=[{"type": "tool_call", "name": "search_restaurants",
                                                         "args": {}, "id": call_id}])
     model = PerInvocationFake([])
     graph = create_agent_graph(model=model)
     async def run(token):
-        return await graph.ainvoke({"messages": [HumanMessage(content=token.removeprefix("Bearer "))]}, config={
-            "configurable": {"mcp_url": "http://localhost:8001/mcp", "authorization": token}
+        return await graph.ainvoke({"messages": [HumanMessage(content=f"Find food in Test ({token.removeprefix('Bearer ')})")]}, config={
+            "configurable": {"mcp_url": "http://localhost:8001/mcp", "authorization": token,
+                             "supported_cities": ("Test",)}
         })
     alpha, beta = await asyncio.gather(run("Bearer alpha"), run("Bearer beta"))
     assert sorted(received) == ["Bearer alpha", "Bearer beta"]
@@ -219,14 +230,17 @@ async def test_multiple_sequential_tool_rounds_complete(monkeypatch):
     calls = []
     async def fake_call(*args):
         calls.append(args)
-        return SimpleNamespace(is_error=False, structured_content=[], content=[])
+        return SimpleNamespace(is_error=False, structured_content=[{
+            "id": "R001", "name": "Leaf", "city": "Pune", "cuisine": "Indian", "description": "",
+            "lat": "1", "lng": "2", "rating": "4", "open_hours": "all", "is_open": True, "price_band": 1,
+        }], content=[])
     monkeypatch.setattr(restaurants, "call_mcp_tool", fake_call)
     model = FakeChatModel([
         AIMessage(content="", tool_calls=[{"type": "tool_call", "name": "search_restaurants", "args": {}, "id": "round-1"}]),
         AIMessage(content="", tool_calls=[{"type": "tool_call", "name": "search_restaurants", "args": {}, "id": "round-2"}]),
         AIMessage(content="finished"),
     ])
-    result = await create_agent_graph(model=model).ainvoke({"messages": [HumanMessage(content="search twice")]}, config={
+    result = await create_agent_graph(model=model).ainvoke({"messages": [HumanMessage(content="Find restaurants in Pune; search twice")]}, config={
         "configurable": {"mcp_url": "http://localhost:8001/mcp", "authorization": "Bearer multi"}
     })
     links = [message.tool_call_id for message in result["messages"] if isinstance(message, ToolMessage)]
@@ -272,11 +286,11 @@ async def test_malformed_tool_arguments_never_reach_mcp(monkeypatch):
                                             "args": {"user_id": "attacker", "city": "Paris"}, "id": "bad-args"}]),
         AIMessage(content="The request could not be completed."),
     ])
-    result = await create_agent_graph(model=model).ainvoke({"messages": [HumanMessage(content="search")]}, config={
+    result = await create_agent_graph(model=model).ainvoke({"messages": [HumanMessage(content="Find food in Bengaluru")]}, config={
         "configurable": {"mcp_url": "http://localhost:8001/mcp", "authorization": "Bearer safe"}
     })
     tool_message = next(message for message in result["messages"] if isinstance(message, ToolMessage))
-    assert tool_message.tool_call_id == "bad-args" and "error" in tool_message.content.lower()
+    assert tool_message.tool_call_id == "bad-args" and "city" in tool_message.content.lower()
     assert not calls
 
 
@@ -413,7 +427,7 @@ async def test_malformed_supported_city_invocation_config_fails_closed(cities):
 @pytest.mark.anyio
 @pytest.mark.parametrize("trusted,model_coords,state_coords,expected", [
     (None,(1,2),(1,2),False),
-    ({"latitude":3,"longitude":4},(1,2),None,False),
+    ({"latitude":3,"longitude":4},(1,2),None,True),
     ({"latitude":3,"longitude":4},(3,4),None,True),
     (None,(3,4),{"latitude":3,"longitude":4},False),
     ({"latitude":"NaN","longitude":4},(3,4),None,False),
@@ -421,12 +435,12 @@ async def test_malformed_supported_city_invocation_config_fails_closed(cities):
 async def test_preview_coordinate_provenance_fail_closed(monkeypatch,trusted,model_coords,state_coords,expected):
     from agent.tools import orders
     calls=[]
-    async def fake_call(*args):
-        calls.append(args)
+    async def fake_call(url, token, name, arguments):
+        calls.append((url, token, name, arguments))
         return SimpleNamespace(is_error=False,structured_content={
             "restaurant":{"id":"R1","name":"N","city":"C","cuisine":"x","description":"","lat":"1","lng":"2","rating":"4","open_hours":"all","is_open":True,"price_band":1},
             "items":[],"subtotal":"0","currency":"INR","requires_explicit_confirmation":False,
-            "delivery_latitude":str(model_coords[0]),"delivery_longitude":str(model_coords[1]),
+            "delivery_latitude":str(arguments["delivery_latitude"]),"delivery_longitude":str(arguments["delivery_longitude"]),
             "confirmation_id":None,"confirmation_expires_at":None},content=[])
     monkeypatch.setattr(orders,"call_mcp_tool",fake_call)
     model=FakeChatModel([AIMessage(content="",tool_calls=[{"type":"tool_call","name":"preview_order",
@@ -438,15 +452,22 @@ async def test_preview_coordinate_provenance_fail_closed(monkeypatch,trusted,mod
     if state_coords: state["trusted_delivery_location"]=state_coords
     result=await create_agent_graph(model=model).ainvoke(state,config=config)
     assert bool(calls)==expected
-    if not expected: assert "Please confirm your delivery location?" in str(result["messages"])
+    if expected:
+        assert calls[0][3]["delivery_latitude"] == str(trusted["latitude"])
+        assert calls[0][3]["delivery_longitude"] == str(trusted["longitude"])
+        assert "delivery_latitude" not in str(result["messages"][-2].content)
+    else:
+        assert "Set a validated delivery point" in str(result["messages"])
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("trusted,model_id,state_ids,expected", [
-    ([],"D0001",None,False), (["D0001"],"D0001",None,True),
-    ([],"D0001",["D0001"],False), ("D0001","D0001",None,False),
+@pytest.mark.parametrize("selection,model_id,expected", [
+    ("Find food in Pune. Please add Paneer Tikka", "D0001", True),
+    ("Find food in Pune. Please add Paneer Tikka", "D9999", False),
+    ("Find food in Pune. Show me vegetarian options", "D0001", False),
 ])
-async def test_add_to_cart_requires_trusted_menu_selection(monkeypatch,trusted,model_id,state_ids,expected):
+async def test_add_to_cart_requires_owner_scoped_verified_menu_and_explicit_name_selection(monkeypatch,selection,model_id,expected):
+    import json
     from agent.tools import cart
     calls=[]
     async def fake_call(*args):
@@ -455,75 +476,130 @@ async def test_add_to_cart_requires_trusted_menu_selection(monkeypatch,trusted,m
             "restaurant_id":"R001","status":"active","version":1,"items":[{"id":str(uuid4()),"dish_id":model_id,"quantity":1,"unit_price":"2"}],
             "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","subtotal":"2","validation_warnings":[]},content=[])
     monkeypatch.setattr(cart,"call_mcp_tool",fake_call)
+    menu={"restaurant":{"id":"R001","name":"Leaf","city":"Pune","cuisine":"Indian","rating":"4.2","price_band":2,"is_open":True,"open_hours":"10-22"},
+          "dishes":[{"id":"D0001","restaurant_id":"R001","name":"Paneer Tikka","veg_type":"veg","jain_friendly":True,"spice_level":1,"allergens":[],"price":"200","prep_minutes":15,"rating":"4.3"}]}
     model=FakeChatModel([AIMessage(content="",tool_calls=[{"type":"tool_call","name":"add_to_cart",
         "args":{"dish_id":model_id,"quantity":1},"id":"add"}]),AIMessage(content="Please select a listed dish?")])
-    config={"configurable":{"mcp_url":"http://localhost:8001/mcp","authorization":"Bearer dish","trusted_selected_dish_ids":trusted}}
-    state={"messages":[HumanMessage(content="Add this dish") ]}
-    if state_ids is not None: state["trusted_selected_dish_ids"]=state_ids
+    config={"configurable":{"mcp_url":"http://localhost:8001/mcp","authorization":"Bearer dish",
+                            "supported_cities":("Pune",)}}
+    searched=[{"id":"R001","name":"Leaf","city":"Pune","cuisine":"Indian","rating":"4.2",
+               "price_band":2,"is_open":True,"open_hours":"10-22"}]
+    state={"messages":[HumanMessage(content=selection),
+        AIMessage(content="",tool_calls=[{"type":"tool_call","name":"search_restaurants","args":{"city":"Pune"},"id":"search-1"}]),
+        ToolMessage(content=json.dumps(searched),tool_call_id="search-1",name="search_restaurants"),
+        AIMessage(content="",tool_calls=[{"type":"tool_call","name":"get_menu","args":{"restaurant_id":"R001"},"id":"menu-1"}]),
+        ToolMessage(content=json.dumps(menu),tool_call_id="menu-1",name="get_menu") ]}
     await create_agent_graph(model=model).ainvoke(state,config=config)
     assert bool(calls)==expected
 
+
+@pytest.mark.anyio
+async def test_caller_or_model_supplied_dish_ids_without_menu_evidence_are_ignored(monkeypatch):
+    from agent.tools import cart
+    called = []
+
+    async def fake_call(*args):
+        called.append(args)
+
+    monkeypatch.setattr(cart, "call_mcp_tool", fake_call)
+    model = FakeChatModel([
+        AIMessage(content="", tool_calls=[{"type": "tool_call", "name": "add_to_cart",
+            "args": {"dish_id": "D0001", "quantity": 1}, "id": "untrusted-add"}]),
+        AIMessage(content="Please select a dish from a retrieved menu first."),
+    ])
+    # Even caller-config and state values cannot manufacture menu evidence.
+    result = await create_agent_graph(model=model).ainvoke(
+        {"messages": [HumanMessage(content="Please add Paneer Tikka")],
+         "trusted_selected_dish_ids": ["D0001"]},
+        config={"configurable": {
+            "mcp_url": "http://localhost:8001/mcp", "authorization": "Bearer isolated",
+            "trusted_selected_dish_ids": ["D0001"],
+        }},
+    )
+    assert called == []
+    assert "retrieved menu" in str(result["messages"])
+
 @pytest.mark.anyio
 async def test_concurrent_users_isolate_tokens_locations_dishes_results_and_history(monkeypatch):
-    from agent.tools import cart, orders
+    import json
+    from agent.tools import cart, menu, orders, restaurants
 
-    profiles={"A":{"token":"Bearer token-A","coords":(13.1,77.1),"dish":"D0001","restaurant":"R001"},
-              "B":{"token":"Bearer token-B","coords":(19.1,72.1),"dish":"D0002","restaurant":"R002"}}
+    profiles={"A":{"token":"Bearer token-A","coords":(13.1,77.1),"dish":"D0001","name":"Paneer Tikka","restaurant":"R001"},
+              "B":{"token":"Bearer token-B","coords":(19.1,72.1),"dish":"D0002","name":"Masala Dosa","restaurant":"R002"}}
     calls=[]
     async def fake_call(url,token,name,args):
         user=next(key for key,value in profiles.items() if value["token"]==token)
+        p=profiles[user]
         calls.append((user,token,name,args))
         await asyncio.sleep(.005 if user=="A" else 0)
+        if name=="search_restaurants":
+            return SimpleNamespace(is_error=False,structured_content=[{
+                "id":p["restaurant"],"name":user,"city":"Pune","cuisine":"Indian","description":"",
+                "lat":"18","lng":"73","rating":"4","open_hours":"all",
+                "price_band":1,"is_open":True}],content=[])
+        if name=="get_menu":
+            return SimpleNamespace(is_error=False,structured_content={
+                "restaurant":{"id":p["restaurant"],"name":user,"city":"Pune","cuisine":"Indian","description":"",
+                    "lat":"18","lng":"73","rating":"4","open_hours":"all","is_open":True,"price_band":1},
+                "dishes":[{"id":p["dish"],"restaurant_id":p["restaurant"],"name":p["name"],"veg_type":"veg",
+                    "jain_friendly":True,"spice_level":1,"allergens":[],"price":"200","prep_minutes":15,"rating":"4"}]},content=[])
         if name=="preview_order":
             return SimpleNamespace(is_error=False,structured_content={
-                "restaurant":{"id":profiles[user]["restaurant"],"name":user,"city":"Test","cuisine":"Test","description":"",
-                    "lat":"1","lng":"2","rating":"4","open_hours":"all","is_open":True,"price_band":1},
+                "restaurant":{"id":p["restaurant"],"name":user,"city":"Pune","cuisine":"Indian","description":"",
+                    "lat":"18","lng":"73","rating":"4","open_hours":"all","is_open":True,"price_band":1},
                 "items":[],"subtotal":"0","currency":"INR","requires_explicit_confirmation":False,
-                "delivery_latitude":str(args["delivery_latitude"]),"delivery_longitude":str(args["delivery_longitude"]),
-                "confirmation_id":None,"confirmation_expires_at":None},content=[])
+                "delivery_latitude":args["delivery_latitude"],"delivery_longitude":args["delivery_longitude"],
+                "confirmation_id":str(uuid4()),"confirmation_expires_at":"2026-12-26T12:00:00+00:00"},content=[])
         return SimpleNamespace(is_error=False,structured_content={"id":str(uuid4()),"user_id":str(uuid4()),
-            "restaurant_id":profiles[user]["restaurant"],"status":"active","version":1,
+            "restaurant_id":p["restaurant"],"status":"active","version":1,
             "items":[{"id":str(uuid4()),"dish_id":args["dish_id"],"quantity":1,"unit_price":"2"}],
             "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","subtotal":"2","validation_warnings":[]},content=[])
-    monkeypatch.setattr(orders,"call_mcp_tool",fake_call)
-    monkeypatch.setattr(cart,"call_mcp_tool",fake_call)
+    for module in (cart, menu, orders, restaurants):
+        monkeypatch.setattr(module,"call_mcp_tool",fake_call)
 
     class UserAwareModel(FakeChatModel):
         async def ainvoke(self,messages,config=None):
             self.configs.append(config)
-            user=next(m.content for m in messages if isinstance(m,HumanMessage))
-            profile=profiles[user]
+            human=next(m.content for m in messages if isinstance(m,HumanMessage))
+            user="A" if " A please" in human else "B"
+            p=profiles[user]
             tool_messages=[m for m in messages if isinstance(m,ToolMessage)]
             n=len(tool_messages)
             if n==0:
-                args={"delivery_latitude":profile["coords"][0],"delivery_longitude":profile["coords"][1]}
-                return AIMessage(content="",tool_calls=[{"type":"tool_call","name":"preview_order","args":args,"id":f"{user}-preview"}])
+                return AIMessage(content="",tool_calls=[{"type":"tool_call","name":"search_restaurants",
+                    "args":{"city":"Pune"},"id":f"{user}-search"}])
             if n==1:
-                return AIMessage(content="",tool_calls=[{"type":"tool_call","name":"add_to_cart","args":{"dish_id":profile["dish"],"quantity":1},"id":f"{user}-add"}])
+                return AIMessage(content="",tool_calls=[{"type":"tool_call","name":"get_menu",
+                    "args":{"restaurant_id":p["restaurant"]},"id":f"{user}-menu"}])
             if n==2:
+                return AIMessage(content="",tool_calls=[{"type":"tool_call","name":"add_to_cart",
+                    "args":{"dish_id":p["dish"],"quantity":1},"id":f"{user}-add"}])
+            if n==3:
+                return AIMessage(content="",tool_calls=[{"type":"tool_call","name":"preview_order",
+                    "args":{"delivery_latitude":999,"delivery_longitude":999},"id":f"{user}-preview"}])
+            if n==4:
                 other="B" if user=="A" else "A"
-                return AIMessage(content="",tool_calls=[
-                    {"type":"tool_call","name":"preview_order","args":{"delivery_latitude":profiles[other]["coords"][0],"delivery_longitude":profiles[other]["coords"][1]},"id":f"{user}-foreign-preview"},
-                    {"type":"tool_call","name":"add_to_cart","args":{"dish_id":profiles[other]["dish"],"quantity":1},"id":f"{user}-foreign-add"}])
-            return AIMessage(content=f"Done for {user}: {tool_messages[0].content} {tool_messages[1].content}")
+                return AIMessage(content="",tool_calls=[{"type":"tool_call","name":"add_to_cart",
+                    "args":{"dish_id":profiles[other]["dish"],"quantity":1},"id":f"{user}-foreign-add"}])
+            return AIMessage(content=f"Done for {user}: {tool_messages[0].content}")
 
     model=UserAwareModel([])
     graph=create_agent_graph(model=model)
     async def invoke(user):
         p=profiles[user]
-        return await graph.ainvoke({"messages":[HumanMessage(content=user)],"trusted_delivery_location":p["coords"],"trusted_selected_dish_ids":[profiles["A" if user=="B" else "B"]["dish"]]},config={
+        return await graph.ainvoke({"messages":[HumanMessage(content=f"Find food in Pune. {user} please add {p['name']} and preview my order")]},config={
             "configurable":{"mcp_url":"http://localhost:8001/mcp","authorization":p["token"],
-                "trusted_delivery_location":{"latitude":p["coords"][0],"longitude":p["coords"][1]},
-                "trusted_selected_dish_ids":[p["dish"]]}})
+                "trusted_delivery_location":{"latitude":p["coords"][0],"longitude":p["coords"][1]}}})
     a,b=await asyncio.gather(invoke("A"),invoke("B"))
-    assert {(u,t,n) for u,t,n,_ in calls}=={("A","Bearer token-A","preview_order"),("A","Bearer token-A","add_to_cart"),
-        ("B","Bearer token-B","preview_order"),("B","Bearer token-B","add_to_cart")}
+    assert {(u,t,n) for u,t,n,_ in calls}=={
+        ("A","Bearer token-A","search_restaurants"),("A","Bearer token-A","get_menu"),("A","Bearer token-A","add_to_cart"),("A","Bearer token-A","preview_order"),
+        ("B","Bearer token-B","search_restaurants"),("B","Bearer token-B","get_menu"),("B","Bearer token-B","add_to_cart"),("B","Bearer token-B","preview_order")}
     assert all(call[3].get("dish_id") != profiles["B" if call[0]=="A" else "A"]["dish"] for call in calls if call[2]=="add_to_cart")
     assert all((Decimal(call[3]["delivery_latitude"]),Decimal(call[3]["delivery_longitude"]))==tuple(Decimal(str(v)) for v in profiles[call[0]]["coords"]) for call in calls if call[2]=="preview_order")
     for user,result in (("A",a),("B",b)):
         tool_messages=[m for m in result["messages"] if isinstance(m,ToolMessage)]
-        assert [m.tool_call_id for m in tool_messages]==[f"{user}-preview",f"{user}-add",f"{user}-foreign-preview",f"{user}-foreign-add"]
-        assert "Please provide or verify" in tool_messages[2].content
-        assert "Please select a dish" in tool_messages[3].content
+        assert "Please select a dish" in tool_messages[-1].content
+        preview=next(m for m in tool_messages if m.tool_call_id==f"{user}-preview")
+        assert "confirmation_id" not in str(preview.content) and "delivery_latitude" not in str(preview.content)
         assert f"Done for {user}" in result["messages"][-1].content
-        assert model.configs and all(value is None for value in model.configs)
+    assert model.configs and all(value is None for value in model.configs)

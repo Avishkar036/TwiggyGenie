@@ -149,7 +149,7 @@ def test_empty_sqlite_database_upgrades_to_head_with_historical_schema(
         assert fks["order_confirmations"]["fk_order_confirmations_cart_user"]["constrained_columns"] == ["cart_id", "user_id"]
 
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261225_08"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261226_09"
             assert connection.execute(text("PRAGMA integrity_check")).scalar_one() == "ok"
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
             triggers = set(connection.execute(text(
@@ -167,7 +167,7 @@ def test_empty_sqlite_database_upgrades_to_head_with_historical_schema(
             }
         command.upgrade(config, "head")
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261225_08"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261226_09"
             assert {
                 table: connection.execute(text(f'SELECT count(*) FROM "{table}"')).scalar_one()
                 for table in names
@@ -349,7 +349,7 @@ def test_existing_revision_08_database_is_not_rebaselined(tmp_path, monkeypatch)
     try:
         # This models an existing installation whose schema and alembic_version
         # already predate the newly added historical baseline.
-        Base.metadata.create_all(engine)
+        command.upgrade(config, "20261225_08")
         factory = create_session_factory(engine)
         with factory.begin() as db:
             db.add_all([
@@ -375,7 +375,9 @@ def test_existing_revision_08_database_is_not_rebaselined(tmp_path, monkeypatch)
                 "restaurants": connection.execute(text("SELECT count(*) FROM restaurants")).scalar_one(),
                 "version": connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one(),
             }
-            assert after == before
+            assert after["users"] == before["users"]
+            assert after["restaurants"] == before["restaurants"]
+            assert after["version"] == "20261226_09"
             assert connection.execute(text("PRAGMA integrity_check")).scalar_one() == "ok"
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
     finally:
@@ -392,7 +394,81 @@ def test_empty_baseline_can_downgrade_and_reupgrade(tmp_path, monkeypatch) -> No
         assert not (set(inspect(engine).get_table_names()) & FOUNDATIONAL_TABLES)
         command.upgrade(config, "head")
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261225_08"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261226_09"
+            assert connection.execute(text("PRAGMA integrity_check")).scalar_one() == "ok"
+            assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
+    finally:
+        engine.dispose()
+
+
+def test_profile_delivery_location_revision_validates_pair_and_range(tmp_path, monkeypatch) -> None:
+    database_path = (tmp_path / "profile-location.sqlite").resolve()
+    config, database_url = _alembic_config(database_path, monkeypatch)
+    engine = create_database_engine(database_url)
+    try:
+        command.upgrade(config, "20261225_08")
+        assert "delivery_latitude" not in {column["name"] for column in inspect(engine).get_columns("dietary_profiles")}
+        command.upgrade(config, "head")
+        columns = {column["name"]: column for column in inspect(engine).get_columns("dietary_profiles")}
+        assert columns["delivery_latitude"]["nullable"] is True
+        assert columns["delivery_longitude"]["nullable"] is True
+        assert {
+            item["name"] for item in inspect(engine).get_check_constraints("dietary_profiles")
+        } >= {
+            "ck_dietary_profiles_delivery_location_pair",
+            "ck_dietary_profiles_delivery_latitude_range",
+            "ck_dietary_profiles_delivery_longitude_range",
+        }
+        with engine.begin() as connection:
+            valid_user = str(uuid4())
+            connection.execute(text("INSERT INTO users (id) VALUES (:id)"), {"id": valid_user})
+            connection.execute(text(
+                "INSERT INTO dietary_profiles (user_id, diet, allergens, city, delivery_latitude, delivery_longitude) "
+                "VALUES (:id, 'veg', '[]', 'Pune', 18.5204, 73.8567)"
+            ), {"id": valid_user})
+
+        for latitude, longitude in ((18.5, None), (91, 73.8), (18.5, 181)):
+            with pytest.raises(IntegrityError):
+                with engine.begin() as connection:
+                    user_id = str(uuid4())
+                    connection.execute(text("INSERT INTO users (id) VALUES (:id)"), {"id": user_id})
+                    connection.execute(text(
+                        "INSERT INTO dietary_profiles (user_id, diet, allergens, city, delivery_latitude, delivery_longitude) "
+                        "VALUES (:id, 'veg', '[]', 'Pune', :latitude, :longitude)"
+                    ), {"id": user_id, "latitude": latitude, "longitude": longitude})
+    finally:
+        engine.dispose()
+
+
+def test_profile_delivery_location_upgrade_preserves_revision_08_profiles(tmp_path, monkeypatch) -> None:
+    database_path = (tmp_path / "profile-preserve.sqlite").resolve()
+    config, database_url = _alembic_config(database_path, monkeypatch)
+    engine = create_database_engine(database_url)
+    user_id = str(uuid4())
+    try:
+        command.upgrade(config, "20261225_08")
+        with engine.begin() as connection:
+            connection.execute(text("INSERT INTO users (id) VALUES (:id)"), {"id": user_id})
+            connection.execute(text(
+                "INSERT INTO dietary_profiles (user_id, diet, allergens, city, budget) "
+                "VALUES (:id, 'veg', '[\"sesame\"]', 'Pune', 500.00)"
+            ), {"id": user_id})
+        before = None
+        with engine.connect() as connection:
+            before = connection.execute(text(
+                "SELECT user_id, diet, allergens, city, budget FROM dietary_profiles WHERE user_id = :id"
+            ), {"id": user_id}).one()
+
+        command.upgrade(config, "head")
+        with engine.connect() as connection:
+            after = connection.execute(text(
+                "SELECT user_id, diet, allergens, city, budget, delivery_latitude, delivery_longitude "
+                "FROM dietary_profiles WHERE user_id = :id"
+            ), {"id": user_id}).one()
+            assert tuple(after[:5]) == tuple(before)
+            assert after.delivery_latitude is None and after.delivery_longitude is None
+            assert connection.execute(text("SELECT count(*) FROM users WHERE id = :id"), {"id": user_id}).scalar_one() == 1
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261226_09"
             assert connection.execute(text("PRAGMA integrity_check")).scalar_one() == "ok"
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
     finally:

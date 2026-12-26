@@ -50,8 +50,8 @@ async def test_add_forwards_token_and_arguments_and_sanitizes_full_cart(monkeypa
     result = await add_to_cart.ainvoke({"dish_id": "D0001", "quantity": 2}, config=_config("bEaReR unchanged"))
     assert calls == [("http://localhost:8001/mcp", "bEaReR unchanged", "add_to_cart", {"dish_id": "D0001", "quantity": 2})]
     assert "user_id" not in result and "id" not in result and "version" not in result
-    assert result["subtotal"] == Decimal("251.0")
-    assert result["items"] == [{"dish_id": "D0001", "quantity": 2, "unit_price": Decimal("125.5")}]
+    assert result["subtotal"] == "251.0"
+    assert result["items"] == [{"dish_id": "D0001", "quantity": 2, "unit_price": "125.5"}]
 
 
 @pytest.mark.anyio

@@ -85,4 +85,40 @@ describe('DevelopmentAuthPanel', () => {
     expect(container.textContent).toContain('could not be completed')
     expect(container.textContent).not.toContain('private server data')
   })
+
+  it('sends a paired optional profile delivery point when creating the identity', async () => {
+    const requests: RequestInit[] = []
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push(init ?? {})
+      return ({
+      ok: true,
+      json: async () => ({ access_token: 'temporary', token_type: 'bearer', expires_in: 1800 }),
+      } as Response)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await act(async () => { render() })
+    const latitude = container.querySelector<HTMLInputElement>('[aria-label="Delivery latitude"]')
+    const longitude = container.querySelector<HTMLInputElement>('[aria-label="Delivery longitude"]')
+    await act(async () => {
+      if (latitude) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+        setter?.call(latitude, '18.5204')
+        latitude.dispatchEvent(new Event('input', { bubbles: true }))
+        latitude.dispatchEvent(new Event('change', { bubbles: true }))
+      }
+      if (longitude) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+        setter?.call(longitude, '73.8567')
+        longitude.dispatchEvent(new Event('input', { bubbles: true }))
+        longitude.dispatchEvent(new Event('change', { bubbles: true }))
+      }
+    })
+    const createButton = Array.from(container.querySelectorAll('button')).find((button) => button.textContent?.includes('Create temporary'))
+    await act(async () => {
+      createButton?.click()
+      await new Promise((resolve) => window.setTimeout(resolve, 0))
+    })
+    const request = JSON.parse(String(requests[0]?.body))
+    expect(request).toMatchObject({ delivery_latitude: 18.5204, delivery_longitude: 73.8567 })
+  })
 })

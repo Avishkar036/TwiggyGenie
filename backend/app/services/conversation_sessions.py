@@ -152,15 +152,13 @@ def _safe_key(key: str) -> bool:
 
 
 def _validate_tool_call_args(tool_name: str, args: Any, *, supported_cities: Any = None) -> None:
-    """Validate persisted model tool arguments against the actual tool surface.
-
-    Preview calls remain deliberately unpersistable because their arguments
-    contain delivery coordinates; a future safe preview summary is still needed.
-    """
+    """Validate persisted tool arguments against the actual tool surface."""
     if not isinstance(args, dict):
         raise InvalidConversationState("Tool arguments are malformed.")
     if tool_name == "preview_order":
-        raise InvalidConversationState("Preview calls cannot be persisted yet.")
+        if args:
+            raise InvalidConversationState("Order preview arguments contain private location data.")
+        return
     schema = _TOOL_ARGUMENT_SCHEMAS.get(tool_name)
     if schema is None:
         raise InvalidConversationState("Tool arguments contain unsupported fields.")
@@ -375,6 +373,28 @@ def _validate_tool_summary(tool_name: str, content: Any) -> None:
         for raw_warning in payload["validation_warnings"]:
             warning = _require_fields(raw_warning, warning_fields)
             _require_strings(warning, warning_fields)
+    elif tool_name == "preview_order":
+        preview_fields = {"restaurant", "items", "subtotal", "currency", "requires_explicit_confirmation"}
+        preview_item_fields = {"dish_id", "dish_name", "quantity", "unit_price", "line_total"}
+        if not isinstance(payload, dict) or set(payload) != preview_fields or not isinstance(payload["items"], list):
+            raise InvalidConversationState("Order preview result is not a safe summary.")
+        restaurant = _require_fields(payload["restaurant"], restaurant_fields)
+        _require_strings(restaurant, {"id", "name", "city", "cuisine", "open_hours"})
+        _require_number(restaurant["rating"])
+        if isinstance(restaurant["price_band"], bool) or not isinstance(restaurant["price_band"], int):
+            raise InvalidConversationState("Order preview result is not a safe summary.")
+        if not isinstance(restaurant["is_open"], bool):
+            raise InvalidConversationState("Order preview result is not a safe summary.")
+        if payload["currency"] != "INR" or not isinstance(payload["requires_explicit_confirmation"], bool):
+            raise InvalidConversationState("Order preview result is not a safe summary.")
+        _require_number(payload["subtotal"], nonnegative=True)
+        for raw_item in payload["items"]:
+            item = _require_fields(raw_item, preview_item_fields)
+            _require_strings(item, {"dish_id", "dish_name"})
+            if isinstance(item["quantity"], bool) or not isinstance(item["quantity"], int) or item["quantity"] <= 0:
+                raise InvalidConversationState("Order preview result is not a safe summary.")
+            _require_number(item["unit_price"], nonnegative=True)
+            _require_number(item["line_total"], nonnegative=True)
     elif tool_name == "track_order":
         order_fields = {
             "id", "status", "restaurant", "items", "subtotal", "delivery_fee", "tax", "total",
@@ -417,8 +437,8 @@ def _validate_tool_summary(tool_name: str, content: Any) -> None:
                 raise InvalidConversationState("Order tracking result is not a safe summary.")
             _require_number(item["unit_price"], nonnegative=True)
     else:
-        # Preview and order lifecycle responses carry delivery/confirmation or
-        # internal order identifiers, so they are not persisted in this phase.
+        # Order lifecycle responses carry internal order identifiers and remain
+        # unpersistable in chat.
         raise InvalidConversationState("This tool result cannot be persisted.")
     _validate_json_value(payload)
 

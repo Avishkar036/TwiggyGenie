@@ -161,15 +161,17 @@ def _decode_preview(result: Any) -> dict[str, Any]:
         if isinstance(payload, dict) and set(payload) == {"result"}:
             payload = payload["result"]
         response = _PreviewResponse.model_validate(payload)
-        restaurant = {field: getattr(response.restaurant, field) for field in _RESTAURANT_FIELDS}
+        restaurant = {field: str(response.restaurant.rating) if field == "rating" else getattr(response.restaurant, field)
+                      for field in _RESTAURANT_FIELDS}
         return {
             "restaurant": restaurant,
-            "items": [{field: getattr(item, field) for field in _ITEM_FIELDS} for item in response.items],
-            "subtotal": response.subtotal,
+            "items": [{field: str(getattr(item, field)) if field in {"unit_price", "line_total"} else getattr(item, field)
+                       for field in _ITEM_FIELDS} for item in response.items],
+            "subtotal": str(response.subtotal),
             "currency": response.currency,
             "requires_explicit_confirmation": response.requires_explicit_confirmation,
-            "delivery_latitude": response.delivery_latitude,
-            "delivery_longitude": response.delivery_longitude,
+            "delivery_latitude": str(response.delivery_latitude),
+            "delivery_longitude": str(response.delivery_longitude),
             "confirmation_id": response.confirmation_id,
             "confirmation_expires_at": response.confirmation_expires_at,
         }
@@ -191,6 +193,7 @@ async def preview_order(
     authorization = _context(config, "authorization")
     if not isinstance(mcp_url, str) or not isinstance(authorization, str):
         raise PreviewOrderError("Authentication context is required.")
+
 
     acknowledged = _context(config, "high_value_acknowledged") is True
     body = {

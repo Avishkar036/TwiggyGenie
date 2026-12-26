@@ -25,6 +25,8 @@ def create_evaluation_token(
         allergens=request.allergens,
         city=request.city,
         budget=request.budget,
+        delivery_latitude=request.delivery_latitude,
+        delivery_longitude=request.delivery_longitude,
     )
 
     with db.begin():

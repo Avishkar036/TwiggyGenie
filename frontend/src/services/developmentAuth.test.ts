@@ -31,4 +31,16 @@ describe('development evaluation token request', () => {
     await expect(createDevelopmentToken('http://localhost:8000', network)).rejects.toThrow('could not reach the API')
     await expect(createDevelopmentToken('http://localhost:8000', network)).rejects.not.toThrow('evaluation-token')
   })
+
+  it('sends optional delivery coordinates only as profile fields when both are supplied', async () => {
+    const calls: Array<RequestInit | undefined> = []
+    const fetchImpl: FetchLike = async (_input, init) => {
+      calls.push(init)
+      return new Response(JSON.stringify({ access_token: 'temporary', token_type: 'bearer', expires_in: 900 }), { status: 200 })
+    }
+    await createDevelopmentToken('http://localhost:8000', fetchImpl, { latitude: 18.5204, longitude: 73.8567 })
+    expect(JSON.parse(String(calls[0]?.body))).toEqual({
+      diet: 'veg', allergens: [], city: 'Pune', delivery_latitude: 18.5204, delivery_longitude: 73.8567,
+    })
+  })
 })

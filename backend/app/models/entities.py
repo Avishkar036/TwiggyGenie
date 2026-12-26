@@ -61,6 +61,13 @@ def _nonnegative(value: Decimal | int | str) -> Decimal:
     return amount
 
 
+def _bounded_decimal(value: Decimal | int | str, lower: Decimal, upper: Decimal) -> Decimal:
+    amount = Decimal(str(value))
+    if not amount.is_finite() or not lower <= amount <= upper:
+        raise ValueError("coordinate is outside its valid range")
+    return amount
+
+
 class CompletedChatResponseSnapshot(BaseModel):
     """Minimal, explicitly allowlisted response data safe for a completed turn."""
 
@@ -133,6 +140,19 @@ class DietaryProfile(TimestampMixin, Base):
     __table_args__ = (
         CheckConstraint("diet IN ('veg', 'jain', 'eggetarian', 'nonveg')", name="diet_allowed"),
         CheckConstraint("budget IS NULL OR budget >= 0", name="budget_nonnegative"),
+        CheckConstraint(
+            "(delivery_latitude IS NULL AND delivery_longitude IS NULL) OR "
+            "(delivery_latitude IS NOT NULL AND delivery_longitude IS NOT NULL)",
+            name="delivery_location_pair",
+        ),
+        CheckConstraint(
+            "delivery_latitude IS NULL OR delivery_latitude BETWEEN -90 AND 90",
+            name="delivery_latitude_range",
+        ),
+        CheckConstraint(
+            "delivery_longitude IS NULL OR delivery_longitude BETWEEN -180 AND 180",
+            name="delivery_longitude_range",
+        ),
     )
 
     user_id: Mapped[UUID] = mapped_column(
@@ -142,11 +162,21 @@ class DietaryProfile(TimestampMixin, Base):
     allergens: Mapped[list[str]] = mapped_column(MutableList.as_mutable(JSON), nullable=False, default=list)
     city: Mapped[str | None] = mapped_column(String(80))
     budget: Mapped[Decimal | None] = mapped_column(Numeric(10, 2))
+    delivery_latitude: Mapped[Decimal | None] = mapped_column(Numeric(9, 6))
+    delivery_longitude: Mapped[Decimal | None] = mapped_column(Numeric(9, 6))
     user: Mapped[User] = relationship(back_populates="dietary_profile")
 
     @validates("budget")
     def validate_budget(self, _: str, value: Decimal | int | str | None) -> Decimal | None:
         return None if value is None else _nonnegative(value)
+
+    @validates("delivery_latitude")
+    def validate_delivery_latitude(self, _: str, value: Decimal | int | str | None) -> Decimal | None:
+        return None if value is None else _bounded_decimal(value, Decimal("-90"), Decimal("90"))
+
+    @validates("delivery_longitude")
+    def validate_delivery_longitude(self, _: str, value: Decimal | int | str | None) -> Decimal | None:
+        return None if value is None else _bounded_decimal(value, Decimal("-180"), Decimal("180"))
 
 
 class Restaurant(Base):

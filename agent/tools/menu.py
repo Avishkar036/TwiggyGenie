@@ -103,9 +103,11 @@ def _decode_menu(result: Any) -> dict[str, Any]:
         restaurant = _Restaurant.model_validate(payload.get("restaurant"))
         dishes = [_Dish.model_validate(dish) for dish in payload["dishes"]]
         return {
-            "restaurant": {field: getattr(restaurant, field) for field in _RESTAURANT_FIELDS},
+            "restaurant": {field: str(restaurant.rating) if field == "rating" else getattr(restaurant, field)
+                           for field in _RESTAURANT_FIELDS},
             "dishes": [
-                {field: getattr(dish, field) for field in _DISH_FIELDS}
+                {field: str(getattr(dish, field)) if field in {"price", "rating"} else getattr(dish, field)
+                 for field in _DISH_FIELDS}
                 for dish in dishes
             ],
         }

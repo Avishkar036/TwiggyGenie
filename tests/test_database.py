@@ -3,6 +3,7 @@
 import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 from sqlalchemy import inspect, select
@@ -342,3 +343,25 @@ def test_dataset_import_preserves_ids_references_and_is_idempotent(db_session, t
         dish.id: dish.restaurant_id for dish in db_session.scalars(select(Dish))
     } == {row["id"]: row["restaurant_id"] for row in source_dishes}
     assert db_session.scalar(select(Dish.spice_level).where(Dish.id == "D9001")) == source_dishes[0]["spice_level"]
+
+
+def test_checked_in_synthetic_demo_catalog_imports_idempotently(db_session) -> None:
+    dataset_dir = Path(__file__).resolve().parents[1] / "backend" / "data" / "synthetic_demo_catalog"
+    first = import_catalog(db_session, dataset_dir)
+    db_session.commit()
+    second = import_catalog(db_session, dataset_dir)
+    db_session.commit()
+
+    assert first == {
+        "source_restaurants": 3, "source_dishes": 5,
+        "restaurants": 3, "dishes": 5, "unresolved_dish_restaurants": 0,
+    }
+    assert second == first
+    restaurant_ids = {row.id for row in db_session.scalars(select(Restaurant))}
+    assert restaurant_ids == {"R901", "R902", "R903"}
+    dishes = {row.id: row for row in db_session.scalars(select(Dish))}
+    assert set(dishes) == {"D9001", "D9002", "D9003", "D9004", "D9005"}
+    assert {dish.restaurant_id for dish in dishes.values()} <= restaurant_ids
+    assert dishes["D9001"].veg_type == "veg" and dishes["D9001"].jain_friendly is True
+    assert dishes["D9003"].allergens == ["peanut"] and dishes["D9003"].price == Decimal("680.00")
+    assert db_session.scalar(select(Restaurant.is_open).where(Restaurant.id == "R902")) is False

@@ -71,12 +71,12 @@ async def test_menu_forwards_exact_arguments_and_sanitizes_response(monkeypatch)
     })]
     assert result["restaurant"] == {
         "id": "R001", "name": "Leaf", "city": "Bengaluru", "cuisine": "South Indian",
-        "rating": Decimal("4.5"), "price_band": 2, "is_open": True, "open_hours": "10:00-22:00",
+        "rating": "4.5", "price_band": 2, "is_open": True, "open_hours": "10:00-22:00",
     }
     assert result["dishes"] == [{
         "id": "D0001", "restaurant_id": "R001", "name": "untrusted dish text",
         "veg_type": "veg", "jain_friendly": True, "spice_level": 0, "allergens": ["peanut"],
-        "price": Decimal("125.5"), "prep_minutes": 15, "rating": Decimal("4.4"),
+        "price": "125.5", "prep_minutes": 15, "rating": "4.4",
     }]
 
 

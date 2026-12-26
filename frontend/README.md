@@ -33,8 +33,11 @@ does not claim to search live restaurants or place orders. Choose **Live** to
 use the authenticated API. Live sending stays disabled until you explicitly
 open **Dev access** and choose **Create temporary dev identity**. This calls
 `POST /api/eval/token`, creates a new evaluation user record in the backend
-database, and returns an expiring development token. This is not a production
-login and that backend user record is not automatically deleted.
+database, and returns an expiring development token. Optional delivery latitude
+and longitude inputs are validated and saved on that temporary profile for order
+previews; enter both or leave both blank. The coordinates are never sent as chat
+body fields or exposed in the token response. This is not a production login and
+that backend user record is not automatically deleted.
 
 The token and the current Live conversation/session ID remain in React memory
 only. They are not stored in browser storage, cookies, or URLs. Refresh, clear,
@@ -70,7 +73,12 @@ of an uncertain turn after refresh, so do not assume it had no backend effects.
 `VITE_API_BASE_URL` is a URL only, never a place for tokens or private backend
 secrets. Live mode does not enable order placement, cancellation, tracking, or
 operator reconciliation. The backend chat allowlist currently includes
-restaurant search, menu retrieval, cart operations, and order preview only.
+restaurant search, menu retrieval, cart operations, and order preview only. A
+cart-add call is accepted only after a real `get_menu` result in the current
+owner's conversation and an explicit dish-name selection in the latest customer
+message. An order preview uses the optional validated delivery point saved on the
+authenticated profile. Without one, the assistant reports that the profile needs
+a delivery location; it does not invent coordinates or call Commerce.
 
 ## Restaurant discovery panel
 

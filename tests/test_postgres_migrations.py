@@ -246,7 +246,7 @@ def test_postgres_fresh_alembic_chain_and_schema_are_idempotent(
     expected_tables = FOUNDATIONAL_TABLES | CONVERSATION_TABLES | {"alembic_version"}
     assert set(inspect(engine).get_table_names()) == expected_tables
     with engine.connect() as connection:
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "20261225_08"
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "20261226_09"
 
     # Verify representative SQLAlchemy type mappings on the PostgreSQL dialect.
     columns = {
@@ -258,12 +258,17 @@ def test_postgres_fresh_alembic_chain_and_schema_are_idempotent(
     assert isinstance(columns["dietary_profiles"]["allergens"]["type"], sa.JSON)
     assert isinstance(columns["conversation_sessions"]["conversation_state"]["type"], sa.JSON)
     assert isinstance(columns["orders"]["subtotal"]["type"], sa.Numeric)
+    assert isinstance(columns["dietary_profiles"]["delivery_latitude"]["type"], sa.Numeric)
+    assert columns["dietary_profiles"]["delivery_latitude"]["nullable"] is True
+    assert columns["dietary_profiles"]["delivery_longitude"]["nullable"] is True
     assert isinstance(columns["conversation_sessions"]["created_at"]["type"], sa.DateTime)
     assert columns["conversation_sessions"]["created_at"]["type"].timezone is True
     assert columns["conversation_sessions"]["execution_generation"]["default"] in {"0", "0::integer"}
 
     expected_checks = {
         "ck_dietary_profiles_diet_allowed", "ck_dietary_profiles_budget_nonnegative",
+        "ck_dietary_profiles_delivery_location_pair", "ck_dietary_profiles_delivery_latitude_range",
+        "ck_dietary_profiles_delivery_longitude_range",
         "ck_restaurants_latitude_range", "ck_restaurants_longitude_range",
         "ck_restaurants_rating_range", "ck_restaurants_price_band_range",
         "ck_dishes_veg_type_allowed", "ck_dishes_spice_level_range",

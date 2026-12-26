@@ -5,7 +5,7 @@ from decimal import Decimal
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 
 class ORMReadSchema(BaseModel):
@@ -231,6 +231,14 @@ class EvalTokenRequest(BaseModel):
     )
     city: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
     budget: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False, max_digits=10, decimal_places=2)
+    delivery_latitude: Decimal | None = Field(default=None, ge=-90, le=90, allow_inf_nan=False, max_digits=9, decimal_places=6)
+    delivery_longitude: Decimal | None = Field(default=None, ge=-180, le=180, allow_inf_nan=False, max_digits=9, decimal_places=6)
+
+    @model_validator(mode="after")
+    def validate_delivery_location_pair(self) -> "EvalTokenRequest":
+        if (self.delivery_latitude is None) != (self.delivery_longitude is None):
+            raise ValueError("delivery latitude and longitude must be supplied together")
+        return self
 
 
 class TokenResponse(BaseModel):

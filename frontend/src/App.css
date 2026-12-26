@@ -41,6 +41,8 @@
 .dev-auth > summary::before { margin-right: 5px; color: #bd8d4a; content: '•'; }
 .dev-auth__panel { position: absolute; top: calc(100% + 8px); right: 0; z-index: 4; display: grid; width: min(290px, calc(100vw - 28px)); gap: 10px; padding: 14px; border: 1px solid #e9e2d4; border-radius: 13px; background: #fffdfa; box-shadow: 0 12px 30px rgb(44 43 34 / 12%); }
 .dev-auth__copy { margin: 0; color: #77776d; font-size: 10px; line-height: 1.5; }
+.dev-auth__panel label { display: grid; gap: 4px; color: #725b37; font-size: 10px; }
+.dev-auth__panel input { width: 100%; min-height: 32px; padding: 6px 8px; border: 1px solid #e4d5b9; border-radius: 7px; color: #38382f; background: #fff; font: inherit; }
 .dev-auth__actions { display: flex; gap: 6px; }
 .dev-auth__actions button { min-height: 32px; padding: 0 9px; border: 1px solid #e4d5b9; border-radius: 8px; color: #725b37; background: #fff; font: inherit; font-size: 9px; font-weight: 650; cursor: pointer; }
 .dev-auth__actions button:disabled { cursor: progress; opacity: 0.6; }

@@ -1055,8 +1055,8 @@ async def test_chat_graph_blocks_preview_and_cart_without_server_provenance(chat
     response=client.post("/api/agent/chat",json={"message":"continue"},headers={"Authorization":f"Bearer {token}"})
     assert not called
     if tool_name == "preview_order":
-        assert response.status_code == 503
-        assert response.json() == {"detail": "Agent service is temporarily unavailable"}
+        assert response.status_code == 200
+        assert "Set a validated delivery point" in response.json()["assistant_message"]
     else:
         assert response.status_code == 200
 

@@ -7,14 +7,26 @@ export interface DevelopmentTokenResult {
 }
 
 /** Called only from the explicit development identity button. Never logs or persists the token. */
-export async function createDevelopmentToken(baseUrl: string, fetchImpl: FetchLike = fetch): Promise<DevelopmentTokenResult> {
+export async function createDevelopmentToken(
+  baseUrl: string,
+  fetchImpl: FetchLike = fetch,
+  deliveryLocation?: { latitude: number; longitude: number },
+): Promise<DevelopmentTokenResult> {
   let response: Response
   try {
     response = await fetchImpl(apiEndpoint(baseUrl, '/api/eval/token'), {
       method: 'POST',
       credentials: 'omit',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ diet: 'veg', allergens: [], city: 'Pune' }),
+      body: JSON.stringify({
+        diet: 'veg',
+        allergens: [],
+        city: 'Pune',
+        ...(deliveryLocation ? {
+          delivery_latitude: deliveryLocation.latitude,
+          delivery_longitude: deliveryLocation.longitude,
+        } : {}),
+      }),
     })
   } catch {
     throw new ChatApiError('network')

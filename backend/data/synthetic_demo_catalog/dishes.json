@@ -1,0 +1,62 @@
+[
+  {
+    "id": "D9001",
+    "restaurant_id": "R901",
+    "name": "Synthetic Paneer Tikka Plate",
+    "veg_type": "veg",
+    "jain_friendly": true,
+    "spice_level": 1,
+    "allergens": ["dairy"],
+    "price": "240.00",
+    "prep_minutes": 18,
+    "rating": "4.6"
+  },
+  {
+    "id": "D9002",
+    "restaurant_id": "R901",
+    "name": "Fictional Garden Rice Bowl",
+    "veg_type": "veg",
+    "jain_friendly": true,
+    "spice_level": 0,
+    "allergens": [],
+    "price": "165.00",
+    "prep_minutes": 12,
+    "rating": "4.4"
+  },
+  {
+    "id": "D9003",
+    "restaurant_id": "R901",
+    "name": "Imaginary Peanut Curry",
+    "veg_type": "veg",
+    "jain_friendly": false,
+    "spice_level": 3,
+    "allergens": ["peanut"],
+    "price": "680.00",
+    "prep_minutes": 28,
+    "rating": "4.1"
+  },
+  {
+    "id": "D9004",
+    "restaurant_id": "R902",
+    "name": "Fictional Idli Sampler",
+    "veg_type": "veg",
+    "jain_friendly": true,
+    "spice_level": 0,
+    "allergens": ["sesame"],
+    "price": "120.00",
+    "prep_minutes": 10,
+    "rating": "3.9"
+  },
+  {
+    "id": "D9005",
+    "restaurant_id": "R903",
+    "name": "Made-Up Coconut Stew",
+    "veg_type": "veg",
+    "jain_friendly": false,
+    "spice_level": 2,
+    "allergens": ["coconut"],
+    "price": "310.00",
+    "prep_minutes": 22,
+    "rating": "3.8"
+  }
+]

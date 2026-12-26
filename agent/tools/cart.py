@@ -153,8 +153,9 @@ def _decode_cart(result: Any) -> dict[str, Any]:
         return {
             "restaurant_id": cart.restaurant_id,
             "status": cart.status,
-            "items": [{field: getattr(item, field) for field in _ITEM_FIELDS} for item in cart.items],
-            "subtotal": cart.subtotal,
+            "items": [{field: str(item.unit_price) if field == "unit_price" else getattr(item, field)
+                       for field in _ITEM_FIELDS} for item in cart.items],
+            "subtotal": str(cart.subtotal),
             "validation_warnings": [
                 {field: getattr(warning, field) for field in _WARNING_FIELDS}
                 for warning in cart.validation_warnings

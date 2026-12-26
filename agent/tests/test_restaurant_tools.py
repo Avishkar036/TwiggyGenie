@@ -108,7 +108,7 @@ async def test_search_forwards_supported_arguments_and_invocation_authorization(
             "name": "Leaf Kitchen",
             "city": "Bengaluru",
             "cuisine": "South Indian",
-            "rating": Decimal("4.7"),
+            "rating": "4.7",
             "price_band": 2,
             "is_open": True,
             "open_hours": "10:00-23:00",
@@ -182,7 +182,7 @@ async def test_valid_response_is_sanitized_and_preserves_schema_values(monkeypat
             "name": "Leaf Kitchen",
             "city": "Bengaluru",
             "cuisine": "South Indian",
-            "rating": Decimal("4.7"),
+            "rating": "4.7",
             "price_band": 2,
             "is_open": True,
             "open_hours": "10:00-23:00",
@@ -208,7 +208,7 @@ async def test_response_accepts_schema_valid_id_and_decimal_rating(
     output = await search_restaurants.ainvoke({}, config=_config())
 
     assert output[0]["id"] == restaurant_id
-    assert output[0]["rating"] == Decimal(str(rating))
+    assert output[0]["rating"] == str(Decimal(str(rating)))
 
 
 @pytest.mark.anyio
@@ -288,7 +288,7 @@ async def test_search_accepts_serialized_decimal_strings_without_precision_loss(
     output = await search_restaurants.ainvoke({}, config=_config())
     # Coordinates are validated against RestaurantRead, then excluded from the
     # model-facing projection. Rating remains customer-visible and precise.
-    assert output[0]["rating"] == Decimal("4.9876543210123456789")
+    assert output[0]["rating"] == "4.9876543210123456789"
 
 
 def test_central_registry_has_eight_unique_tools_and_expected_schemas():

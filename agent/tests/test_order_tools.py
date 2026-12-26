@@ -113,7 +113,7 @@ async def test_preview_response_is_validated_and_sanitized(monkeypatch):
     assert "user_id" not in output and "internal" not in output
     assert "description" not in output["restaurant"] and "lat" not in output["restaurant"]
     assert output["confirmation_id"] is not None
-    assert output["items"][0]["line_total"] == Decimal("20")
+    assert output["items"][0]["line_total"] == "20"
 
 
 @pytest.mark.anyio
@@ -173,7 +173,7 @@ async def test_concurrent_preview_tokens_and_responses_are_isolated(monkeypatch)
         preview_order.ainvoke({"delivery_latitude": 3, "delivery_longitude": 4}, config=_config("Bearer second")),
     )
     assert sorted(calls) == [("Bearer first", True), ("Bearer second", False)]
-    assert first["subtotal"] == Decimal("10") and second["subtotal"] == Decimal("20")
+    assert first["subtotal"] == "10" and second["subtotal"] == "20"
 
 
 @pytest.mark.anyio

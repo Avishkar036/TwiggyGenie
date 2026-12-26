@@ -98,7 +98,8 @@ def _decode_restaurants(result: Any) -> list[dict[str, Any]]:
 
         validated = [RestaurantResponse.model_validate(item) for item in payload]
         return [
-            {field: getattr(item, field) for field in _SAFE_RESTAURANT_FIELDS}
+            {field: str(item.rating) if field == "rating" else getattr(item, field)
+             for field in _SAFE_RESTAURANT_FIELDS}
             for item in validated
         ]
     except RestaurantSearchError:

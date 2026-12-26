@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 import re
+import json
 from decimal import Decimal, InvalidOperation
 
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
@@ -34,6 +35,119 @@ if set(CHAT_TOOL_NAMES) & BLOCKED_TOOLS or any(name not in _TOOLS_BY_NAME for na
 EXECUTABLE_TOOLS = [_TOOLS_BY_NAME[name] for name in CHAT_TOOL_NAMES]
 GRAPH_RECURSION_LIMIT = 12
 DEFAULT_SUPPORTED_CITIES = ("Bengaluru", "Chennai", "Delhi", "Hyderabad", "Mumbai", "Pune")
+MISSING_TRUSTED_LOCATION_MESSAGE = "Set a validated delivery point on your profile before requesting an order preview."
+
+
+def _menu_evidence(state: ConversationState) -> list[dict[str, Any]]:
+    """Return dishes only from correlated get_menu tool results in this history."""
+    messages = state.get("messages", [])
+    menu_call_ids = {
+        (call.get("id"), call.get("args", {}).get("restaurant_id"))
+        for message in messages
+        if getattr(message, "type", None) == "ai"
+        for call in (getattr(message, "tool_calls", None) or [])
+        if isinstance(call, dict) and call.get("name") == "get_menu"
+        and isinstance(call.get("id"), str) and isinstance(call.get("args"), dict)
+        and isinstance(call.get("args", {}).get("restaurant_id"), str)
+    }
+    evidence: list[dict[str, Any]] = []
+    for message in messages:
+        matching_calls = [call for call in menu_call_ids if call[0] == getattr(message, "tool_call_id", None)]
+        if getattr(message, "type", None) != "tool" or not matching_calls:
+            continue
+        content = getattr(message, "content", None)
+        if isinstance(content, str):
+            try:
+                content = json.loads(content)
+            except (TypeError, ValueError):
+                continue
+        if not isinstance(content, dict) or not isinstance(content.get("dishes"), list):
+            continue
+        restaurant = content.get("restaurant")
+        requested_restaurant_ids = {call[1] for call in matching_calls}
+        if (not isinstance(restaurant, dict) or restaurant.get("id") not in requested_restaurant_ids
+                or not isinstance(restaurant.get("city"), str)):
+            continue
+        for dish in content["dishes"]:
+            if (isinstance(dish, dict) and isinstance(dish.get("id"), str)
+                    and re.fullmatch(r"D[0-9]{4}", dish["id"])
+                    and dish.get("restaurant_id") == restaurant["id"]
+                    and isinstance(dish.get("name"), str) and dish["name"].strip()):
+                evidence.append({"id": dish["id"], "name": dish["name"].strip(),
+                                 "city": restaurant["city"], "restaurant_id": restaurant["id"]})
+    return evidence
+
+
+def _searched_restaurant_ids(state: ConversationState, expected_city: str | None) -> frozenset[str]:
+    """Scope menu retrieval to restaurants returned by authenticated city search."""
+    if expected_city is None:
+        return frozenset()
+    messages = state.get("messages", [])
+    search_ids = {
+        call.get("id")
+        for message in messages
+        if getattr(message, "type", None) == "ai"
+        for call in (getattr(message, "tool_calls", None) or [])
+        if isinstance(call, dict) and call.get("name") == "search_restaurants" and isinstance(call.get("id"), str)
+    }
+    allowed: set[str] = set()
+    for message in messages:
+        if getattr(message, "type", None) != "tool" or getattr(message, "tool_call_id", None) not in search_ids:
+            continue
+        content = getattr(message, "content", None)
+        if isinstance(content, str):
+            try:
+                content = json.loads(content)
+            except (TypeError, ValueError):
+                continue
+        if not isinstance(content, list):
+            continue
+        for restaurant in content:
+            if (isinstance(restaurant, dict) and isinstance(restaurant.get("id"), str)
+                    and re.fullmatch(r"R[0-9]{3}", restaurant["id"])
+                    and isinstance(restaurant.get("city"), str)
+                    and restaurant["city"].casefold() == expected_city.casefold()):
+                allowed.add(restaurant["id"])
+    return frozenset(allowed)
+
+
+def _selected_catalog_dishes(state: ConversationState, expected_city: str | None) -> frozenset[str]:
+    """Bind an explicit latest customer selection to a previously retrieved menu."""
+    latest = next((message.content for message in reversed(state.get("messages", []))
+                   if getattr(message, "type", None) == "human" and isinstance(message.content, str)), "")
+    if not latest or not re.search(r"\b(?:add|select|choose|take|want|have|order)\b", latest, re.I):
+        return frozenset()
+    matches = {
+        dish["id"] for dish in _menu_evidence(state)
+        if expected_city is not None and dish["city"].casefold() == expected_city.casefold()
+        if re.search(rf"(?<!\w){re.escape(dish['name'])}(?!\w)", latest, re.I)
+    }
+    return frozenset(matches) if len(matches) == 1 else frozenset()
+
+
+def _sanitize_preview_tool_results(result: dict[str, Any], preview_ids: set[str]) -> dict[str, Any]:
+    """Remove location and one-use confirmation authority before state persistence."""
+    messages = result.get("messages")
+    if not isinstance(messages, list):
+        return result
+    for message in messages:
+        if getattr(message, "type", None) != "tool" or getattr(message, "tool_call_id", None) not in preview_ids:
+            continue
+        content = getattr(message, "content", None)
+        if isinstance(content, str):
+            try:
+                payload = json.loads(content)
+            except (TypeError, ValueError):
+                continue
+        else:
+            payload = content
+        if isinstance(payload, dict) and {
+            "restaurant", "items", "subtotal", "currency", "requires_explicit_confirmation"
+        }.issubset(payload):
+            message.content = json.dumps({key: payload[key] for key in (
+                "restaurant", "items", "subtotal", "currency", "requires_explicit_confirmation"
+            )}, separators=(",", ":"), ensure_ascii=False)
+    return result
 
 
 class ConversationState(MessagesState, total=False):
@@ -138,6 +252,15 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
         return None, resolved
 
     async def call_model(state: ConversationState, config: RunnableConfig) -> dict[str, Any]:
+        latest_message = state.get("messages", [])[-1] if state.get("messages") else None
+        if (getattr(latest_message, "type", None) == "tool"
+                and latest_message.content == MISSING_TRUSTED_LOCATION_MESSAGE):
+            return {
+                "messages": [AIMessage(content=MISSING_TRUSTED_LOCATION_MESSAGE)],
+                "missing_required_information": ["delivery point"],
+                "pending_clarification_question": None,
+                "conversation_stage": "responding",
+            }
         question, resolved_city = clarification(state, config)
         if question:
             return {"messages": [AIMessage(content=question)], "current_user_intent": "restaurant_discovery",
@@ -186,32 +309,63 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
         cfg = config.get("configurable", {})
         cfg = cfg if isinstance(cfg, dict) else {}
         trusted_location = cfg.get("trusted_delivery_location")
-        trusted_dishes = cfg.get("trusted_selected_dish_ids", ())
+        _question, expected_city = clarification(state, config)
+        trusted_dishes = _selected_catalog_dishes(state, expected_city)
+        searched_restaurants = _searched_restaurant_ids(state, expected_city)
         errors: list[ToolMessage] = []
+        preview_ids: set[str] = set()
+        preview_calls: list[dict[str, Any]] = []
         for call in calls:
             args = call.get("args", {})
             name = call.get("name")
             reason = None
             if name == "preview_order":
-                try:
-                    actual = (Decimal(str(args["delivery_latitude"])), Decimal(str(args["delivery_longitude"])))
-                    expected = (Decimal(str(trusted_location["latitude"])), Decimal(str(trusted_location["longitude"])))
-                    if not all(value.is_finite() for value in (*actual, *expected)) or actual != expected:
-                        reason = "Please provide or verify your delivery location before previewing."
-                except (TypeError, KeyError, InvalidOperation, ValueError):
-                    reason = "Please provide or verify your delivery location before previewing."
+                preview_calls.append(call)
+                if isinstance(call.get("id"), str):
+                    preview_ids.add(call["id"])
+                if trusted_location is None:
+                    reason = MISSING_TRUSTED_LOCATION_MESSAGE
+                else:
+                    try:
+                        latitude = Decimal(str(trusted_location["latitude"]))
+                        longitude = Decimal(str(trusted_location["longitude"]))
+                        if (not latitude.is_finite() or not longitude.is_finite()
+                                or not Decimal("-90") <= latitude <= Decimal("90")
+                                or not Decimal("-180") <= longitude <= Decimal("180")):
+                            raise ValueError("invalid profile coordinates")
+                    except (TypeError, KeyError, InvalidOperation, ValueError):
+                        reason = MISSING_TRUSTED_LOCATION_MESSAGE
+                    else:
+                        # Model coordinates are overwritten by the authenticated
+                        # profile before the tool sees them.
+                        call["args"] = {"delivery_latitude": str(latitude), "delivery_longitude": str(longitude)}
             elif name == "search_restaurants":
-                expected = clarification(state, config)[1]
                 supplied = args.get("city")
-                if expected is not None and supplied is not None and supplied.casefold() != expected.casefold():
+                if expected_city is None:
+                    reason = "Please provide a supported city before searching restaurants."
+                elif supplied is not None and (not isinstance(supplied, str)
+                                               or supplied.casefold() != expected_city.casefold()):
                     reason = "Restaurant search city must match the customer's supported request city."
-            elif name == "add_to_cart" and (not isinstance(trusted_dishes, (list, tuple, set)) or args.get("dish_id") not in trusted_dishes):
+                else:
+                    # Never let the model omit or broaden the city constraint.
+                    args["city"] = expected_city
+            elif name == "get_menu":
+                restaurant_id = args.get("restaurant_id")
+                if not isinstance(restaurant_id, str) or restaurant_id not in searched_restaurants:
+                    reason = "Search restaurants in the customer's supported city before opening a menu."
+            elif name == "add_to_cart" and args.get("dish_id") not in trusted_dishes:
                 reason = "Please select a dish from the retrieved menu before adding it to your cart."
             if reason:
                 errors.append(ToolMessage(content=reason, tool_call_id=call.get("id", "invalid-tool-call")))
         if errors:
+            for call in preview_calls:
+                call["args"] = {}
             return {"messages": errors}
-        return await tool_node.ainvoke(state, config=config)
+        result = await tool_node.ainvoke(state, config=config)
+        for call in preview_calls:
+            # Never persist or feed coordinates back into later model prompts.
+            call["args"] = {}
+        return _sanitize_preview_tool_results(result, preview_ids)
 
     graph = StateGraph(ConversationState)
     graph.add_node("llm", call_model)
