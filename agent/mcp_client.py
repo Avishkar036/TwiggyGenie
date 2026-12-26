@@ -9,6 +9,10 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import CallToolResult
 
+from agent.execution_grant_context import (
+    EXECUTION_GRANT_HEADER,
+    execution_grant_for_mcp_url,
+)
 from agent.logging_security import install_mcp_streamable_http_log_filter
 
 
@@ -119,9 +123,14 @@ async def call_mcp_tool(
     if "user_id" in tool_arguments:
         raise MCPClientArgumentError("user_id cannot be supplied as an identity argument.")
 
+    request_headers = {"Authorization": authorization}
+    execution_grant = execution_grant_for_mcp_url(mcp_url)
+    if execution_grant is not None:
+        request_headers[EXECUTION_GRANT_HEADER] = execution_grant
+
     try:
         async with httpx2.AsyncClient(
-            headers={"Authorization": authorization},
+            headers=request_headers,
             timeout=10,
             transport=transport,
             follow_redirects=False,

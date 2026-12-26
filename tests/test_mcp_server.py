@@ -2,7 +2,11 @@
 
 import asyncio
 import json
+from pathlib import Path
+import time
+from uuid import uuid4
 
+import jwt
 import pytest
 import httpx2
 from mcp import ClientSession
@@ -14,6 +18,68 @@ from mcp_server.commerce_client import (
     extract_bearer_authorization,
 )
 from mcp_server.server import app, create_app
+import mcp_server.server as server_module
+from mcp_server.config import Settings as MCPSettings
+from backend.app.services.execution_grants import (
+    EXECUTION_GRANT_AUDIENCE,
+    EXECUTION_GRANT_ISSUER,
+    EXECUTION_GRANT_VERSION,
+)
+
+
+_GRANT_TEST_DIR = Path(__file__).parent / "fixtures" / "execution_grant_test_keys"
+_GRANT_PRIVATE = (_GRANT_TEST_DIR / "signer_a_private.pem").read_text(encoding="ascii")
+_GRANT_PUBLIC = (_GRANT_TEST_DIR / "signer_a_public.pem").read_text(encoding="ascii")
+_GRANT_KID = "mcp-test-signer"
+_GRANT_HEADER = "X-Twiggy-Execution-Grant"
+
+
+def _test_grant(*, audience: str = EXECUTION_GRANT_AUDIENCE, expired: bool = False) -> str:
+    now = int(time.time())
+    turn_id = uuid4()
+    return jwt.encode(
+        {
+            "iss": EXECUTION_GRANT_ISSUER,
+            "aud": audience,
+            "iat": now - (120 if expired else 0),
+            "exp": now - 1 if expired else now + 120,
+            "token_version": EXECUTION_GRANT_VERSION,
+            "jti": str(uuid4()),
+            "execution_id": str(uuid4()),
+            "turn_id": str(turn_id),
+            "user_id": str(uuid4()),
+            "session_id": None,
+            "scope": {"kind": "TURN", "id": str(turn_id)},
+            "generation": 1,
+        },
+        _GRANT_PRIVATE,
+        algorithm="RS256",
+        headers={"typ": "JWT", "kid": _GRANT_KID},
+    )
+
+
+def _configure_grant_verifier(monkeypatch) -> None:
+    monkeypatch.setenv("COMMERCE_API_BASE_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("EXECUTION_GRANT_ACTIVE_KID", _GRANT_KID)
+    monkeypatch.setenv("EXECUTION_GRANT_PUBLIC_KEYS", json.dumps({_GRANT_KID: _GRANT_PUBLIC}))
+    monkeypatch.delenv("EXECUTION_GRANT_RETIRED_AT", raising=False)
+    monkeypatch.setenv("EXECUTION_GRANT_LIFETIME_SECONDS", "120")
+
+
+def test_mcp_configuration_contains_only_trusted_public_grant_keys(monkeypatch):
+    _configure_grant_verifier(monkeypatch)
+    settings = MCPSettings.from_environment()
+    assert settings.execution_grant_active_kid == _GRANT_KID
+    assert settings.execution_grant_public_keys == {_GRANT_KID: _GRANT_PUBLIC}
+    assert settings.execution_grant_retired_at == {}
+    assert not hasattr(settings, "execution_grant_private_key")
+
+
+def test_mcp_rejects_malformed_public_key_configuration_safely(monkeypatch):
+    monkeypatch.setenv("COMMERCE_API_BASE_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("EXECUTION_GRANT_PUBLIC_KEYS", "not-json-secret-sentinel")
+    with pytest.raises(ValueError, match="EXECUTION_GRANT_PUBLIC_KEYS must be a JSON object"):
+        MCPSettings.from_environment()
 
 
 @pytest.mark.anyio
@@ -63,11 +129,14 @@ async def _call_search_tool(
     *,
     authorization: str | None,
     arguments: dict[str, object] | None = None,
+    execution_grant: str | None = None,
 ):
     """Call the real MCP tool over Streamable HTTP with one request's headers."""
     test_app = create_app()
     transport = httpx2.ASGITransport(app=test_app)
     headers = {"Authorization": authorization} if authorization is not None else {}
+    if execution_grant is not None:
+        headers[_GRANT_HEADER] = execution_grant
     async with test_app.router.lifespan_context(test_app):
         async with httpx2.AsyncClient(
             transport=transport,
@@ -83,6 +152,181 @@ async def _call_search_tool(
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     return await session.call_tool("search_restaurants", arguments or {})
+
+
+@pytest.mark.anyio
+async def test_mcp_verifies_signed_grant_but_forwards_only_customer_auth(monkeypatch, caplog):
+    _configure_grant_verifier(monkeypatch)
+    grant = _test_grant()
+    commerce_calls = []
+
+    class FakeCommerce:
+        async def request(self, method, path, **kwargs):
+            commerce_calls.append((method, path, kwargs))
+            return httpx2.Response(200, json=[{"id": "R001"}])
+
+    monkeypatch.setattr(server_module, "get_commerce_client", lambda: FakeCommerce())
+    result = await _call_search_tool(
+        authorization="Bearer customer-auth-stays-separate",
+        execution_grant=grant,
+    )
+
+    assert result.is_error is False
+    assert result.structured_content == {"result": [{"id": "R001"}]}
+    assert len(commerce_calls) == 1
+    method, path, kwargs = commerce_calls[0]
+    assert method == "GET" and path == "/api/restaurants"
+    assert kwargs == {"authorization": "Bearer customer-auth-stays-separate", "params": {
+        "skip": 0, "limit": 20,
+    }}
+    assert grant not in repr(result)
+    assert grant not in caplog.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("grant_kind", ["tampered", "expired", "wrong-audience", "unconfigured"])
+async def test_invalid_or_unconfigured_grant_fails_before_commerce(
+    monkeypatch, grant_kind: str
+):
+    _configure_grant_verifier(monkeypatch)
+    grant = _test_grant()
+    if grant_kind == "tampered":
+        grant = grant[:-1] + ("A" if grant[-1] != "A" else "B")
+    elif grant_kind == "expired":
+        grant = _test_grant(expired=True)
+    elif grant_kind == "wrong-audience":
+        grant = _test_grant(audience="wrong-worker")
+    elif grant_kind == "unconfigured":
+        monkeypatch.delenv("EXECUTION_GRANT_ACTIVE_KID", raising=False)
+        monkeypatch.delenv("EXECUTION_GRANT_PUBLIC_KEYS", raising=False)
+
+    commerce_calls = []
+
+    class FakeCommerce:
+        async def request(self, *_args, **_kwargs):
+            commerce_calls.append(True)
+            return httpx2.Response(200, json=[])
+
+    monkeypatch.setattr(server_module, "get_commerce_client", lambda: FakeCommerce())
+    result = await _call_search_tool(
+        authorization="Bearer customer-auth",
+        execution_grant=grant,
+    )
+
+    assert result.is_error is True
+    assert "Execution authorization" in str(result.content)
+    assert grant not in repr(result)
+    assert commerce_calls == []
+
+
+@pytest.mark.anyio
+async def test_valid_grant_does_not_replace_customer_authentication(monkeypatch):
+    _configure_grant_verifier(monkeypatch)
+    commerce_calls = []
+
+    class FakeCommerce:
+        async def request(self, *_args, **_kwargs):
+            commerce_calls.append(True)
+            return httpx2.Response(200, json=[])
+
+    monkeypatch.setattr(server_module, "get_commerce_client", lambda: FakeCommerce())
+    result = await _call_search_tool(authorization=None, execution_grant=_test_grant())
+    assert result.is_error is True
+    assert commerce_calls == []
+
+
+@pytest.mark.anyio
+async def test_valid_grant_alone_cannot_authorize_cart_mutation(monkeypatch):
+    _configure_grant_verifier(monkeypatch)
+    commerce_calls = []
+
+    class FakeCommerce:
+        async def request(self, *_args, **_kwargs):
+            commerce_calls.append(True)
+            return httpx2.Response(200, json={})
+
+    monkeypatch.setattr(server_module, "get_commerce_client", lambda: FakeCommerce())
+    result = await _call_cart_tool(
+        authorization=None,
+        execution_grant=_test_grant(),
+        arguments={"dish_id": "D0001", "quantity": 1},
+    )
+    assert result.is_error is True
+    assert commerce_calls == []
+
+
+@pytest.mark.anyio
+async def test_invalid_grant_cannot_downgrade_to_legacy_cart_mutation(monkeypatch):
+    _configure_grant_verifier(monkeypatch)
+    grant = _test_grant()
+    grant = grant[:-1] + ("A" if grant[-1] != "A" else "B")
+    commerce_calls = []
+
+    class FakeCommerce:
+        async def request(self, *_args, **_kwargs):
+            commerce_calls.append(True)
+            return httpx2.Response(200, json={})
+
+    monkeypatch.setattr(server_module, "get_commerce_client", lambda: FakeCommerce())
+    result = await _call_cart_tool(
+        authorization="Bearer customer-auth",
+        execution_grant=grant,
+        arguments={"dish_id": "D0001", "quantity": 1},
+    )
+
+    assert result.is_error is True
+    assert "Execution authorization" in str(result.content)
+    assert grant not in repr(result)
+    assert commerce_calls == []
+
+
+@pytest.mark.anyio
+async def test_grantless_legacy_bearer_path_can_mutate_cart(monkeypatch):
+    # This compatibility path is deliberately not fence-authorized and must be
+    # removed or blocked by the future Commerce enforcement milestone.
+    monkeypatch.delenv("EXECUTION_GRANT_ACTIVE_KID", raising=False)
+    monkeypatch.delenv("EXECUTION_GRANT_PUBLIC_KEYS", raising=False)
+    commerce_calls = []
+
+    class FakeCommerce:
+        async def request(self, method, path, **kwargs):
+            commerce_calls.append((method, path, kwargs))
+            return httpx2.Response(200, json={"cart_id": "test-cart"})
+
+    monkeypatch.setattr(server_module, "get_commerce_client", lambda: FakeCommerce())
+    result = await _call_cart_tool(
+        authorization="Bearer legacy-customer",
+        arguments={"dish_id": "D0001", "quantity": 1},
+    )
+
+    assert result.is_error is False
+    assert len(commerce_calls) == 1
+    method, path, kwargs = commerce_calls[0]
+    assert method == "POST" and path == "/api/cart/items"
+    assert kwargs == {
+        "authorization": "Bearer legacy-customer",
+        "json": {"dish_id": "D0001", "quantity": 1},
+    }
+
+
+@pytest.mark.anyio
+async def test_missing_grant_keeps_explicit_legacy_bearer_path(monkeypatch):
+    # No grant is accepted only as the documented pre-Phase-5D.4 legacy path.
+    monkeypatch.delenv("EXECUTION_GRANT_ACTIVE_KID", raising=False)
+    monkeypatch.delenv("EXECUTION_GRANT_PUBLIC_KEYS", raising=False)
+    commerce_calls = []
+
+    class FakeCommerce:
+        async def request(self, _method, _path, **kwargs):
+            commerce_calls.append(kwargs)
+            return httpx2.Response(200, json=[])
+
+    monkeypatch.setattr(server_module, "get_commerce_client", lambda: FakeCommerce())
+    result = await _call_search_tool(authorization="Bearer legacy-customer", execution_grant=None)
+    assert result.is_error is False
+    assert commerce_calls == [{"authorization": "Bearer legacy-customer", "params": {
+        "skip": 0, "limit": 20,
+    }}]
 
 
 async def _call_menu_tool(
@@ -115,11 +359,14 @@ async def _call_cart_tool(
     *,
     authorization: str | None,
     arguments: dict[str, object] | None = None,
+    execution_grant: str | None = None,
 ):
     """Call the real add_to_cart tool over Streamable HTTP."""
     test_app = create_app()
     transport = httpx2.ASGITransport(app=test_app)
     headers = {"Authorization": authorization} if authorization is not None else {}
+    if execution_grant is not None:
+        headers[_GRANT_HEADER] = execution_grant
     async with test_app.router.lifespan_context(test_app):
         async with httpx2.AsyncClient(
             transport=transport,

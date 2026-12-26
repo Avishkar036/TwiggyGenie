@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
@@ -17,10 +18,17 @@ from backend.app.routers import agent_chat
 
 
 FRONTEND_ORIGIN = "http://localhost:5173"
+_GRANT_TEST_DIR = Path(__file__).parent / "fixtures" / "execution_grant_test_keys"
+_GRANT_PRIVATE = (_GRANT_TEST_DIR / "signer_a_private.pem").read_text(encoding="ascii")
+_GRANT_PUBLIC = (_GRANT_TEST_DIR / "signer_a_public.pem").read_text(encoding="ascii")
+_GRANT_KID = "chat-frontend-integration-test"
 SETTINGS = Settings(
     _env_file=None,
     jwt_secret_key=SecretStr("integration-test-secret-with-enough-entropy-32-bytes!"),
     mcp_server_url="http://mcp.integration.test/mcp",
+    execution_grant_private_key=SecretStr(_GRANT_PRIVATE),
+    execution_grant_active_kid=_GRANT_KID,
+    execution_grant_public_keys={_GRANT_KID: _GRANT_PUBLIC},
 )
 
 

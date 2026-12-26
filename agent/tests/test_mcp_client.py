@@ -12,6 +12,11 @@ from agent.mcp_client import (
     _validate_mcp_url,
     call_mcp_tool,
 )
+from agent.execution_grant_context import (
+    EXECUTION_GRANT_HEADER,
+    bind_execution_grant,
+    execution_grant_for_mcp_url,
+)
 from agent.logging_security import (
     MCP_STREAMABLE_HTTP_LOGGER,
     install_mcp_streamable_http_log_filter,
@@ -26,6 +31,16 @@ def _create_mock_mcp_app():
         """Echo a test value and the request-scoped auth header."""
         await asyncio.sleep(0.01)
         return {"authorization": ctx.headers.get("authorization"), "value": value}
+
+    @server.tool(name="inspect_grant")
+    async def inspect_grant(ctx: Context, value: str) -> dict[str, str | None]:
+        """Echo only test request headers to verify isolated transport behavior."""
+        await asyncio.sleep(0.01)
+        return {
+            "authorization": ctx.headers.get("authorization"),
+            "grant": ctx.headers.get(EXECUTION_GRANT_HEADER.lower()),
+            "value": value,
+        }
 
     return server.streamable_http_app(streamable_http_path="/mcp", stateless_http=True)
 
@@ -85,6 +100,121 @@ async def test_call_mcp_tool_isolates_concurrent_bearer_tokens() -> None:
         "authorization": second_authorization,
         "value": "second",
     }
+
+
+@pytest.mark.anyio
+async def test_execution_grant_is_request_local_and_bound_to_exact_mcp_url(caplog) -> None:
+    app = _create_mock_mcp_app()
+    transport = httpx2.ASGITransport(app=app)
+    trusted_url = "http://127.0.0.1:8001/mcp"
+    other_url = "http://other-mcp.internal/mcp"
+    first_grant = "eyJhbGciOiJSUzI1NiJ9.first-request-grant-sentinel.signature"
+    second_grant = "eyJhbGciOiJSUzI1NiJ9.second-request-grant-sentinel.signature"
+    caplog.set_level(logging.DEBUG, logger=MCP_STREAMABLE_HTTP_LOGGER)
+    external_requests = []
+
+    class CaptureExternalTransport(httpx2.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+            external_requests.append(
+                (str(request.url), request.headers.get(EXECUTION_GRANT_HEADER.lower()))
+            )
+            return httpx2.Response(500, request=request)
+
+    async def call_with_bound_grant(value: str, grant: str):
+        with bind_execution_grant(trusted_url, grant):
+            return await call_mcp_tool(
+                trusted_url,
+                f"Bearer {value}",
+                "inspect_grant",
+                {"value": value},
+                transport=transport,
+            )
+
+    async with app.router.lifespan_context(app):
+        first, second = await asyncio.gather(
+            call_with_bound_grant("first-customer", first_grant),
+            call_with_bound_grant("second-customer", second_grant),
+        )
+        with bind_execution_grant(trusted_url, first_grant):
+            assert execution_grant_for_mcp_url(other_url) is None
+            with pytest.raises(MCPClientError):
+                await call_mcp_tool(
+                    other_url,
+                    "Bearer external-customer",
+                    "inspect_grant",
+                    {"value": "external"},
+                    transport=CaptureExternalTransport(),
+                )
+        after_scope = await call_mcp_tool(
+            trusted_url,
+            "Bearer after-scope",
+            "inspect_grant",
+            {"value": "after-scope"},
+            transport=transport,
+        )
+
+    for result, auth, value, grant in (
+        (first, "Bearer first-customer", "first-customer", first_grant),
+        (second, "Bearer second-customer", "second-customer", second_grant),
+    ):
+        assert result.structured_content == {
+            "authorization": auth,
+            "grant": grant,
+            "value": value,
+        }
+    assert external_requests == [(other_url, None)]
+    assert after_scope.structured_content == {
+        "authorization": "Bearer after-scope",
+        "grant": None,
+        "value": "after-scope",
+    }
+    assert first_grant not in caplog.text
+    assert second_grant not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_execution_grant_is_not_forwarded_across_redirects() -> None:
+    grant = "eyJhbGciOiJSUzI1NiJ9.redirect-bound-grant.signature"
+    seen = []
+    external_url = "https://external.example/mcp"
+
+    class RedirectTransport(httpx2.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+            seen.append((str(request.url), request.headers.get(EXECUTION_GRANT_HEADER.lower())))
+            return httpx2.Response(307, headers={"Location": external_url}, request=request)
+
+    with bind_execution_grant("http://127.0.0.1:8001/mcp", grant):
+        with pytest.raises(MCPClientError):
+            await call_mcp_tool(
+                "http://127.0.0.1:8001/mcp",
+                "Bearer redirect-test",
+                "inspect_grant",
+                {"value": "redirect"},
+                transport=RedirectTransport(),
+            )
+
+    assert seen == [
+        ("http://127.0.0.1:8001/mcp", grant),
+    ]
+
+
+@pytest.mark.anyio
+async def test_execution_grant_context_resets_after_cancellation() -> None:
+    trusted_url = "http://127.0.0.1:8001/mcp"
+    entered = asyncio.Event()
+
+    async def cancelled_graph_scope() -> None:
+        with bind_execution_grant(trusted_url, "cancelled-request-grant-sentinel"):
+            entered.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(cancelled_graph_scope())
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+
+    assert execution_grant_for_mcp_url(trusted_url) is None
 
 
 @pytest.mark.anyio

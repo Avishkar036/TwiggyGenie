@@ -10,20 +10,18 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 import re
 import time
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID, uuid4
 
 import jwt
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from sqlalchemy.orm import Session
+if TYPE_CHECKING:
+    from sqlalchemy.orm import Session
 
-from backend.app.config import Settings
-from backend.app.services.conversation_turns import (
-    ConversationExecutionIdentity,
-    validate_conversation_execution_fence,
-)
+    from backend.app.config import Settings
+    from backend.app.services.conversation_turns import ConversationExecutionIdentity
 
 EXECUTION_GRANT_ALGORITHM = "RS256"
 EXECUTION_GRANT_ISSUER = "twiggy-genie-execution-grants"
@@ -88,7 +86,8 @@ class _GrantConfiguration:
 
 
 def _configuration(settings: Settings) -> _GrantConfiguration:
-    private_value = settings.execution_grant_private_key
+    # Verifier-only services intentionally have no private-key setting at all.
+    private_value = getattr(settings, "execution_grant_private_key", None)
     private_key_pem = None if private_value is None else private_value.get_secret_value()
     active_kid = settings.execution_grant_active_kid
     public_key_pems = settings.execution_grant_public_keys
@@ -138,19 +137,21 @@ def _configuration(settings: Settings) -> _GrantConfiguration:
 def _identity_scope(
     identity: ConversationExecutionIdentity,
 ) -> tuple[Literal["SESSION", "TURN"], UUID]:
-    if not isinstance(identity, ConversationExecutionIdentity):
-        raise InvalidExecutionGrant("The execution identity is invalid.")
-    if (
-        not isinstance(identity.execution_id, UUID)
-        or not isinstance(identity.turn_id, UUID)
-        or not isinstance(identity.user_id, UUID)
-        or (
-            identity.session_id is not None
-            and not isinstance(identity.session_id, UUID)
+    try:
+        valid = (
+            isinstance(identity.execution_id, UUID)
+            and isinstance(identity.turn_id, UUID)
+            and isinstance(identity.user_id, UUID)
+            and (
+                identity.session_id is None
+                or isinstance(identity.session_id, UUID)
+            )
+            and type(identity.generation) is int
+            and identity.generation >= 1
         )
-        or type(identity.generation) is not int
-        or identity.generation < 1
-    ):
+    except AttributeError:
+        valid = False
+    if not valid:
         raise InvalidExecutionGrant("The execution identity is invalid.")
     if identity.session_id is None:
         return "TURN", identity.turn_id
@@ -256,6 +257,10 @@ def issue_execution_grant(
             "Execution-grant issuance requires a clean database session."
         )
     try:
+        # Keep the verifier importable by the standalone MCP package without
+        # making that service depend on the ORM or database stack.
+        from backend.app.services.conversation_turns import validate_conversation_execution_fence
+
         active = validate_conversation_execution_fence(
             db,
             user_id=identity.user_id,

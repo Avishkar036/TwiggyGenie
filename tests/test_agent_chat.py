@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from threading import Event, Lock
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -43,11 +44,20 @@ from backend.app.services.conversation_turns import (
     reconcile_conversation_turn,
 )
 from agent.graph import create_agent_graph
+from agent.execution_grant_context import execution_grant_for_mcp_url
+from backend.app.services.execution_grants import verify_execution_grant
 
 
 SECRET = "S8!rQ2#vX5$kL9@mP3&zA7^cF1*eT6wG"
+_GRANT_TEST_DIR = Path(__file__).parent / "fixtures" / "execution_grant_test_keys"
+_GRANT_PRIVATE = (_GRANT_TEST_DIR / "signer_a_private.pem").read_text(encoding="ascii")
+_GRANT_PUBLIC = (_GRANT_TEST_DIR / "signer_a_public.pem").read_text(encoding="ascii")
+_GRANT_KID = "chat-grant-test"
 SETTINGS = Settings(_env_file=None, jwt_secret_key=SecretStr(SECRET),
-                    mcp_server_url="http://mcp.internal/mcp")
+                    mcp_server_url="http://mcp.internal/mcp",
+                    execution_grant_private_key=SecretStr(_GRANT_PRIVATE),
+                    execution_grant_active_kid=_GRANT_KID,
+                    execution_grant_public_keys={_GRANT_KID: _GRANT_PUBLIC})
 
 
 class ChatTestClient:
@@ -186,7 +196,9 @@ def test_chat_commits_reservation_before_graph_and_completes_atomically(chat_con
     observed = []
     activation_sessions = []
     identities = []
+    issued_grants = []
     real_activation = agent_chat.activate_conversation_execution_fence
+    real_issue_grant = agent_chat.issue_execution_grant
 
     def capture_activation(db, **kwargs):
         result = real_activation(db, **kwargs)
@@ -196,10 +208,37 @@ def test_chat_commits_reservation_before_graph_and_completes_atomically(chat_con
 
     monkeypatch.setattr(agent_chat, "activate_conversation_execution_fence", capture_activation)
 
+    def capture_grant_issuance(db, **kwargs):
+        assert not db.in_transaction()
+        identity = kwargs["identity"]
+        with factory() as observer:
+            fence = observer.scalar(select(ConversationExecutionFence).where(
+                ConversationExecutionFence.turn_id == identity.turn_id
+            ))
+            assert fence is not None and fence.state == "ACTIVE"
+            assert fence.execution_id == identity.execution_id
+            assert fence.generation == identity.generation
+        result = real_issue_grant(db, **kwargs)
+        issued_grants.append((identity, result))
+        return result
+
+    monkeypatch.setattr(agent_chat, "issue_execution_grant", capture_grant_issuance)
+
     class FakeGraph:
         async def ainvoke(self, state, config):
             assert activation_sessions and not activation_sessions[-1].in_transaction()
             assert config["configurable"]["authorization"] == f"Bearer {token}"
+            grant = execution_grant_for_mcp_url(SETTINGS.mcp_server_url)
+            assert grant is not None
+            assert issued_grants and issued_grants[-1][1] == grant
+            claims = verify_execution_grant(grant, settings=SETTINGS)
+            assert claims.user_id == user_id
+            assert claims.turn_id == identities[-1].turn_id
+            assert claims.execution_id == identities[-1].execution_id
+            assert claims.generation == identities[-1].generation
+            assert "execution_grant" not in repr(config)
+            assert grant not in repr(config)
+            assert grant not in repr(state)
             assert "execution_id" not in repr(config)
             assert "execution_id" not in repr(state)
             with factory() as db:
@@ -337,6 +376,41 @@ def test_existing_session_claim_is_visible_to_graph_and_released_atomically(chat
             ConversationExecutionFence.turn_id == turn.id
         ))
         assert fence is not None and fence.state == "FINISHED"
+
+
+def test_missing_grant_signing_config_fails_closed_before_graph(chat_context, monkeypatch):
+    client, factory = chat_context
+    user_id, token = _user(factory)
+    no_grant_settings = Settings(
+        _env_file=None,
+        jwt_secret_key=SecretStr(SECRET),
+        mcp_server_url=SETTINGS.mcp_server_url,
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_auth_settings, lambda: no_grant_settings)
+    graph_calls = []
+
+    class NeverInvokedGraph:
+        async def ainvoke(self, *_args, **_kwargs):
+            graph_calls.append(True)
+            raise AssertionError("graph must not run without a grant signer")
+
+    monkeypatch.setattr(agent_chat, "create_agent_graph", lambda: NeverInvokedGraph())
+    response = client.post(
+        "/api/agent/chat",
+        json={"message": "hello"},
+        headers={"Authorization": f"Bearer {token}", "Idempotency-Key": str(uuid4())},
+    )
+
+    assert response.status_code == 503
+    assert graph_calls == []
+    with factory() as db:
+        turn = db.scalar(select(ConversationTurn).where(ConversationTurn.user_id == user_id))
+        assert turn is not None and turn.status == "UNCERTAIN"
+        assert turn.execution_started_at is not None
+        fence = db.scalar(select(ConversationExecutionFence).where(
+            ConversationExecutionFence.turn_id == turn.id
+        ))
+        assert fence is not None and fence.state == "REVOKED"
 
 
 def test_fence_activation_failure_prevents_graph_and_cleans_unstarted_turn(chat_context, monkeypatch):

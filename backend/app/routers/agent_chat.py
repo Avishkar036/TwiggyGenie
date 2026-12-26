@@ -47,6 +47,7 @@ from backend.app.services.conversation_turns import (
     reserve_conversation_turn,
     validate_completed_response,
 )
+from backend.app.services.execution_grants import issue_execution_grant
 
 class SanitizedChatRoute(APIRoute):
     """Hide rejected input values for requests handled by the chat router only."""
@@ -263,8 +264,22 @@ async def chat(
             user_id=current_user.id,
             expected_session_version=expected_version,
         )
-        graph_started = True
-        result = await graph.ainvoke(state, config=invocation_config)
+        # Activation has committed. Grant issuance independently checks the
+        # exact ACTIVE fence and closes its short read transaction before the
+        # token is bound to the request-local MCP transport context.
+        execution_grant = issue_execution_grant(
+            db,
+            identity=execution_identity,
+            settings=settings,
+        )
+        from agent.execution_grant_context import bind_execution_grant
+
+        # The grant is deliberately absent from LangGraph config and state. The
+        # ContextVar is scoped to this exact first-party MCP URL and reset even
+        # when graph execution raises or is cancelled.
+        with bind_execution_grant(settings.mcp_server_url, execution_grant):
+            graph_started = True
+            result = await graph.ainvoke(state, config=invocation_config)
         messages = result.get("messages", [])
         input_messages = state["messages"]
         if (

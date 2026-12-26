@@ -11,6 +11,11 @@ from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from agent.execution_grant_context import EXECUTION_GRANT_HEADER
+from backend.app.services.execution_grants import (
+    ExecutionGrantError,
+    verify_execution_grant,
+)
 from mcp_server.commerce_client import (
     CommerceAPIClient,
     MissingBearerCredentialsError,
@@ -59,10 +64,32 @@ class StrictMCPServer(MCPServer):
         arguments: dict[str, Any],
         context: Context | None = None,
     ):
+        if context is not None:
+            _verify_optional_execution_grant(context.headers or {})
         allowed = _TOOL_ARGUMENTS.get(name)
         if allowed is not None and set(arguments) - allowed:
             raise ToolError("Unexpected tool argument.")
         return await super().call_tool(name, arguments, context)
+
+
+def _verify_optional_execution_grant(headers: Any) -> None:
+    """Validate a supplied grant; absent grants keep the documented legacy path."""
+    matches = [
+        value
+        for key, value in headers.items()
+        if isinstance(key, str) and key.lower() == EXECUTION_GRANT_HEADER.lower()
+    ]
+    if not matches:
+        return
+    if len(matches) != 1 or not isinstance(matches[0], str) or not matches[0]:
+        raise ToolError("Execution authorization is invalid.")
+    try:
+        verify_execution_grant(matches[0], settings=Settings.from_environment())
+    except (ExecutionGrantError, ValueError):
+        raise ToolError("Execution authorization is invalid or expired.") from None
+    except Exception:
+        # Keep malformed configuration and decoder failures out of MCP responses.
+        raise ToolError("Execution authorization is unavailable.") from None
 
 
 def get_commerce_client() -> CommerceAPIClient:

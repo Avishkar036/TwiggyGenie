@@ -307,6 +307,41 @@ Commerce mutation-time validation remain unimplemented. Revocation cannot stop
 an already-running external worker until those boundaries enforce grants and
 recheck the fence.
 
+### Phase 5D.4A MCP grant transport
+
+The authenticated chat route issues a grant only after the durable execution
+fence activation transaction commits. It binds that grant to a Python
+`ContextVar` for the duration of the graph call; the value is never placed in
+LangGraph state/config, prompt text, tool arguments, descriptions, checkpoints,
+or conversation persistence. The agent MCP client adds
+`X-Twiggy-Execution-Grant` only to requests for the exact MCP URL bound by that
+context. Context reset is guaranteed on return, error, or cancellation. The
+HTTP client does not follow redirects, and the grant is not copied to the
+Commerce API request. Customer `Authorization` remains a separate bearer and is
+the only credential forwarded to Commerce.
+
+The MCP server verifies a supplied grant with the same strict RS256 verifier,
+configured with `EXECUTION_GRANT_ACTIVE_KID`, the public-only
+`EXECUTION_GRANT_PUBLIC_KEYS` registry, and optional `EXECUTION_GRANT_RETIRED_AT`
+metadata. The MCP process does not receive the private signing key. A valid
+signature authenticates the backend grant issuer; it does not authenticate the
+customer and does not replace the customer's bearer. Grant validation is an
+MCP request admission check only: the MCP server does not query the live fence,
+and Commerce does not receive or check this header.
+
+For compatibility, MCP requests with no execution-grant header retain the
+pre-Phase-5D.4 behavior. The chat route always supplies a grant and fails closed
+before graph invocation if it cannot issue one. Grantless direct MCP callers
+and direct Commerce API callers remain legacy paths without execution-fence
+propagation. A valid or previously issued grant therefore does not make cart,
+preview, placement, cancellation, tracking, or other Commerce operations
+revocation-safe. Commerce must later validate the exact user/turn/session/
+generation and current ACTIVE fence atomically at each local side-effect
+boundary. Until that separate milestone, this propagation must not be treated
+as mutation authorization or end-to-end revocation enforcement. Deployments
+must protect the MCP transport with TLS and network controls and keep service
+clocks synchronized; the signed grant is a short-lived bearer credential.
+
 Later enforcement must cover every authenticated path that can trigger a local
 Commerce write: MCP calls and direct Commerce API calls to cart mutation
 (`add_to_cart`), `GET /api/cart` when it creates a missing cart, and
