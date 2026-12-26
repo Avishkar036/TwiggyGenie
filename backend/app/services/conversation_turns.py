@@ -163,6 +163,18 @@ def activate_conversation_execution_fence(
             _serialize_session_fence_operations(
                 db, user_id=user_id, session_id=session_id
             )
+            claim_lookup = select(ConversationSessionTurnClaim.active_turn_id).where(
+                ConversationSessionTurnClaim.session_id == session_id,
+                ConversationSessionTurnClaim.user_id == user_id,
+                ConversationSessionTurnClaim.active_turn_id == turn_id,
+            )
+            if db.get_bind().dialect.name == "postgresql":
+                claim_lookup = claim_lookup.with_for_update()
+            current_claim = db.scalar(claim_lookup)
+            if current_claim != turn_id:
+                raise ConversationExecutionFenceConflict(
+                    "The conversation turn no longer owns the active session claim."
+                )
             matching_claim = exists(select(1).where(
                 ConversationSessionTurnClaim.session_id == session_id,
                 ConversationSessionTurnClaim.user_id == user_id,
@@ -298,7 +310,11 @@ def validate_conversation_execution_fence(
         ConversationExecutionFence.execution_id == execution_id,
         ConversationExecutionFence.user_id == user_id,
         ConversationExecutionFence.turn_id == turn_id,
-        ConversationExecutionFence.session_id.is_(session_id),
+        (
+            ConversationExecutionFence.session_id.is_(None)
+            if session_id is None
+            else ConversationExecutionFence.session_id == session_id
+        ),
         ConversationExecutionFence.generation == generation,
         ConversationExecutionFence.state == "ACTIVE",
         ConversationTurn.status == "IN_PROGRESS",
@@ -417,7 +433,11 @@ def _transition_execution_fence(
         ConversationExecutionFence.execution_id == execution_id,
         ConversationExecutionFence.user_id == user_id,
         ConversationExecutionFence.turn_id == turn_id,
-        ConversationExecutionFence.session_id.is_(session_id),
+        (
+            ConversationExecutionFence.session_id.is_(None)
+            if session_id is None
+            else ConversationExecutionFence.session_id == session_id
+        ),
         ConversationExecutionFence.generation == generation,
         ConversationExecutionFence.state == "ACTIVE",
     ]
@@ -1047,8 +1067,23 @@ def claim_conversation_session_turn(
         statement = insert(ConversationSessionTurnClaim).from_select(
             ["session_id", "user_id", "active_turn_id"], source
         )
-        result = db.execute(statement)
-        if result.rowcount != 1:
+        if db.get_bind().dialect.name == "postgresql":
+            # PostgreSQL's INSERT ... SELECT rowcount is a driver/DBAPI
+            # reporting detail. Use the inserted claim identity as the
+            # authoritative success signal; an empty source SELECT returns no
+            # row, while a conflicting claim still raises the unique violation
+            # handled below. This keeps the eligibility predicate and write in
+            # one atomic statement without treating an empty insert as success.
+            inserted_turn_id = db.execute(
+                statement.returning(ConversationSessionTurnClaim.active_turn_id)
+            ).scalar_one_or_none()
+            inserted = inserted_turn_id == turn_id
+        else:
+            # Preserve the established SQLite behavior while using the
+            # PostgreSQL RETURNING result above for dialect-safe confirmation.
+            result = db.execute(statement)
+            inserted = result.rowcount == 1
+        if not inserted:
             raise ConversationSessionTurnClaimConflict(
                 "The conversation session is already claimed or changed."
             )
@@ -1183,19 +1218,31 @@ def _serialize_session_fence_operations(
 ) -> None:
     """Acquire the cross-dialect serialization point for fence/claim changes.
 
-    Fence activation already writes ``conversation_sessions.execution_generation``
-    before inserting its fence. Release and reconciliation perform this
-    conditional self-update first. PostgreSQL obtains a row write lock; SQLite
-    obtains its database writer lock. The lock is held only for these short
-    database operations, never across model or MCP calls. SQLite locking tests
-    exercise SQLite behavior only; PostgreSQL READ COMMITTED must still be
-    verified in integration testing. Stronger PostgreSQL isolation may abort a
-    loser with a serialization failure, which is safe and must not be retried
-    automatically.
+    PostgreSQL uses SELECT FOR UPDATE on the owned session row; SQLite uses a
+    conditional self-update because SQLite does not implement PostgreSQL-style
+    row locks. Activation, release, and reconciliation all use this same
+    serialization point before accessing claim/fence state. The lock is held
+    only for these short database operations, never across model or MCP calls.
+    Stronger PostgreSQL isolation may abort a loser with a serialization
+    failure, which is safe and must not be retried automatically.
     """
     if not _execution_fence_table_exists(db):
         # Backward-compatible revision-07 deployments have no fence activation
         # operation and therefore need no serialization with fence release.
+        return
+    if db.get_bind().dialect.name == "postgresql":
+        locked_session_id = db.scalar(
+            select(ConversationSession.id)
+            .where(
+                ConversationSession.id == session_id,
+                ConversationSession.user_id == user_id,
+            )
+            .with_for_update()
+        )
+        if locked_session_id is None:
+            raise ConversationSessionTurnClaimConflict(
+                "The conversation session claim no longer matches this turn."
+            )
         return
     result = db.execute(
         update(ConversationSession)
