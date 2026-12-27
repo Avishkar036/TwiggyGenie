@@ -13,7 +13,7 @@ from backend.app.config import Settings
 from backend.app.database import get_db
 from backend.app.models import DietaryProfile, User
 from backend.app.schemas import TokenResponse
-from backend.app.services.demo_auth import client_bucket_key, lock_rate_limit_bucket
+from backend.app.services.demo_auth import global_bucket_key, lock_rate_limit_bucket
 
 
 router = APIRouter(prefix="/api", tags=["demo-authentication"])
@@ -46,10 +46,7 @@ async def demo_login(
         payload = None
 
     verifier = bytes.fromhex(verifier_hex)
-    bucket_key = client_bucket_key(
-        http_request.client.host if http_request.client is not None else None,
-        verifier_hex,
-    )
+    bucket_key = global_bucket_key(verifier_hex)
     raw_candidate = payload.get("access_code") if isinstance(payload, dict) else None
     candidate = raw_candidate if isinstance(raw_candidate, str) and len(raw_candidate) <= 512 else ""
     candidate_digest = sha256(candidate.encode("utf-8")).digest()

@@ -352,11 +352,14 @@ browser sends it only in the JSON body of `POST /api/auth/demo-login`; it is
 not included in a URL, Vite variable, source file, or application log. FastAPI
 checks its SHA-256 digest against `DEMO_AUTH_ACCESS_CODE_SHA256` using a
 constant-time digest comparison. Configure a high-entropy random code, not a
-memorable password. Failed attempts are counted in the migrated
-`demo_auth_rate_limits` table, with a database row lock shared across backend
-workers. The key is derived as an HMAC from the ASGI client address and server
-verifier. Configure trusted proxy handling correctly for the hosting platform;
-otherwise requests can share the proxy's rate-limit bucket.
+memorable password. Failed attempts share one deployment-wide PostgreSQL
+counter protected by a database row lock. The default limit is 60 failures per
+five-minute window. This avoids trusting caller-controlled forwarding headers
+or proxy-dependent client addresses. The global budget can still temporarily
+throttle all demo visitors after sustained failures; it is not a per-person
+limit. The high-entropy code, shared throttle, short JWT lifetime, and
+operational monitoring work together to limit guessing without proxy-header
+trust.
 
 After login, the API creates a distinct synthetic user and returns a 15-minute
 JWT by default. The browser retains the JWT only in React memory. Sign out,

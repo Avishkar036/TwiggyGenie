@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     environment: str = "production"
     demo_auth_enabled: bool = False
     demo_auth_access_code_sha256: str | None = None
-    demo_auth_max_failures: int = 5
+    demo_auth_max_failures: int = 60
     demo_auth_window_seconds: int = 300
     demo_auth_token_expire_seconds: int = 900
     demo_auth_default_city: str = "Pune"

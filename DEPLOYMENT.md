@@ -172,9 +172,14 @@ requires verifying the new database target before migration.
 6. Use same-region Render networking between services when available. If using
    public service URLs, use HTTPS. MCP calls still require a customer bearer;
    protected writes also validate execution grants and active fences.
-7. Failed demo-code attempts are rate-limited in PostgreSQL through a shared
-   table and row locks. This does not replace platform/edge abuse protection
-   for broad public traffic.
+7. Failed demo-code attempts share a PostgreSQL counter across all backend
+   workers: 60 failures per five-minute window by default. This is a global
+   budget, not a per-visitor limit, and sustained invalid traffic can
+   temporarily throttle every demo visitor. The application does not trust
+   `X-Forwarded-For` or other caller-supplied identity headers. Render's edge
+   DDoS protection is not a route-specific credential-guessing limit; add a
+   separately verified edge rule if available, and ensure the Render origin
+   cannot bypass it.
 8. Never replay UNCERTAIN turns or attempt orders during setup. The successful
    live placement was a single synthetic demo order; payment and fulfillment
    are not implemented.
@@ -190,10 +195,14 @@ variables to the FastAPI Render service only:
 | --- | --- |
 | `DEMO_AUTH_ENABLED` | `true` only when you intentionally open restricted synthetic demo access; default is `false` |
 | `DEMO_AUTH_ACCESS_CODE_SHA256` | SHA-256 hex digest of a high-entropy code; server-side only |
-| `DEMO_AUTH_MAX_FAILURES` | Optional, default `5` failures per client bucket |
+| `DEMO_AUTH_MAX_FAILURES` | Optional, default `60` failed attempts across the deployment per window |
 | `DEMO_AUTH_WINDOW_SECONDS` | Optional, default `300` seconds |
 | `DEMO_AUTH_TOKEN_EXPIRE_SECONDS` | Optional, default `900` seconds; allowed `60`–`3600` |
 | `DEMO_AUTH_DEFAULT_CITY` | Optional, default `Pune` |
+
+For this rollout, explicitly set `DEMO_AUTH_MAX_FAILURES=60` on Render if the
+service already has the earlier value `5` saved as an environment override;
+changing the code default does not replace an explicitly configured value.
 
 Generate the code on a trusted PowerShell machine. The following copies only
 the actual code to the clipboard and prints only the digest for the Render
@@ -264,7 +273,10 @@ Vercel deployment and its URL untouched.
    normal current-turn approval and one-use Commerce confirmation. Check
    `GET /api/orders/sessions/{session_id}/placement-status` for recovery; do
    not retry uncertain placement.
-7. Verify the new Vercel Preview works with its exact CORS origin. Do not
+7. Monitor aggregate 401/429 rates without logging access codes. Temporarily
+   set `DEMO_AUTH_ENABLED=false` if abuse causes lockout; rotate the access
+   code and verifier if it may have been exposed.
+8. Verify the new Vercel Preview works with its exact CORS origin. Do not
    change or promote the original submitted Vercel deployment.
 
 ## Provider documentation

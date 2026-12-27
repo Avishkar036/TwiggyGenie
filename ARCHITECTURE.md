@@ -585,14 +585,17 @@ short demo lifetime. The customer JWT is still distinct from RS256 execution
 grants.
 
 Failed authentication attempts are stored in `demo_auth_rate_limits`, added
-by Alembic revision `20261226_11`. Fixed-window counters are keyed using an
-HMAC of the ASGI client address and the server-side verifier, and updated
-inside a database transaction with a row lock, so they are shared across
-workers. The database must be PostgreSQL or SQLite. Behind a reverse proxy,
-the ASGI server must obtain client addresses only from trusted proxy headers;
-without that, multiple visitors can share the proxy's bucket and a few bad
-attempts can temporarily throttle other demo visitors. Do not trust arbitrary
-client-supplied forwarding headers or use wildcard proxy trust.
+by Alembic revision `20261226_11`. One opaque deployment-wide fixed-window
+counter is updated inside a database transaction with a row lock, so it is
+shared across workers. The default is 60 failures per five-minute window. The
+counter deliberately does not use `request.client.host`, `X-Forwarded-For`,
+or another caller-provided identifier because Render proxy identity and
+forwarded-header trust are deployment-dependent. This creates an explicit
+global throttle: sustained invalid traffic can temporarily block all demo
+visitors. The high-entropy code, global attempt budget, short token lifetime,
+edge controls where available, monitoring, and ability to disable/rotate the
+shared code are layered protections. Do not trust arbitrary forwarding
+headers or set Uvicorn forwarded-IP trust to `*`.
 
 `PUT /api/profile/delivery-location` requires the normal customer JWT, accepts
 only a bounded coordinate pair, updates only that authenticated user's

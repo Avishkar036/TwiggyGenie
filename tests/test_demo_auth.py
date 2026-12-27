@@ -16,6 +16,7 @@ from backend.app.config import Settings
 from backend.app.database import create_database_engine, create_session_factory, get_db
 from backend.app.main import app
 from backend.app.models import Base, Cart, DemoAuthRateLimit, DietaryProfile, Order, User
+from backend.app.services.demo_auth import global_bucket_key
 
 
 JWT_SECRET = "demo-auth-test-secret-32-bytes-minimum!"
@@ -72,6 +73,48 @@ def test_missing_and_incorrect_codes_are_generic_and_durably_rate_limited(demo_a
         assert db.scalar(select(func.count()).select_from(User)) == 0
         bucket = db.scalar(select(DemoAuthRateLimit))
         assert bucket is not None and bucket.failed_attempts == 2
+
+
+def test_global_rate_limit_ignores_forged_forwarded_headers_and_caller_identity(demo_auth_context):
+    _, factory, _ = demo_auth_context
+    callers = [
+        TestClient(app, client=("10.0.0.8", 51001)),
+        TestClient(app, client=("10.0.0.8", 51002)),
+        TestClient(app, client=("10.0.0.9", 51003)),
+    ]
+    forwarded_values = ["198.51.100.11", "203.0.113.77", "192.0.2.90"]
+    try:
+        failures = [
+            caller.post(
+                "/api/auth/demo-login",
+                json={"access_code": "incorrect-code"},
+                headers={"X-Forwarded-For": forwarded},
+            )
+            for caller, forwarded in zip(callers[:2], forwarded_values[:2], strict=True)
+        ]
+        blocked = callers[2].post(
+            "/api/auth/demo-login",
+            json={"access_code": ACCESS_CODE},
+            headers={"X-Forwarded-For": forwarded_values[2]},
+        )
+        assert [response.status_code for response in failures] == [401, 401]
+        assert blocked.status_code == 429
+        with factory() as db:
+            buckets = db.scalars(select(DemoAuthRateLimit)).all()
+            assert len(buckets) == 1
+            assert buckets[0].failed_attempts == 2
+            assert buckets[0].bucket_key == global_bucket_key(VERIFIER)
+    finally:
+        for caller in callers:
+            caller.close()
+
+
+def test_global_bucket_is_opaque_and_scoped_to_verifier():
+    first = global_bucket_key(VERIFIER)
+    assert len(first) == 64
+    assert first == global_bucket_key(VERIFIER)
+    assert first != global_bucket_key("f" * 64)
+    assert ACCESS_CODE not in first
 
 
 def test_short_code_is_rejected_and_counted_as_failed_attempt(demo_auth_context):

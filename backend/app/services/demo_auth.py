@@ -12,9 +12,13 @@ from sqlalchemy.orm import Session
 from backend.app.models import DemoAuthRateLimit
 
 
-def client_bucket_key(client_host: str | None, verifier: str) -> str:
-    """Return a non-reversible per-client bucket key using the server verifier as HMAC key."""
-    return hmac.new(verifier.encode("ascii"), (client_host or "unknown").encode("utf-8"), sha256).hexdigest()
+def global_bucket_key(verifier: str) -> str:
+    """Return one opaque durable bucket key for this configured demo verifier.
+
+    Render's caller IP is proxy-dependent. A global bucket avoids trusting
+    forwarded headers or treating a proxy address as an individual visitor.
+    """
+    return hmac.new(verifier.encode("ascii"), b"twiggy-demo-auth-global-failures", sha256).hexdigest()
 
 
 def lock_rate_limit_bucket(
