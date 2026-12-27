@@ -43,6 +43,7 @@ _PRIVATE_KEY = (_KEY_DIR / "signer_a_private.pem").read_text(encoding="ascii")
 _PUBLIC_KEY = (_KEY_DIR / "signer_a_public.pem").read_text(encoding="ascii")
 _SETTINGS = Settings(
     _env_file=None,
+    environment="development",
     jwt_secret_key=SecretStr("chat-order-confirmation-test-secret-32-bytes!"),
     mcp_server_url="http://mcp.test/mcp",
     execution_grant_private_key=SecretStr(_PRIVATE_KEY),

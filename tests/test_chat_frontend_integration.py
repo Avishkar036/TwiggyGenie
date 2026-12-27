@@ -24,6 +24,7 @@ _GRANT_PUBLIC = (_GRANT_TEST_DIR / "signer_a_public.pem").read_text(encoding="as
 _GRANT_KID = "chat-frontend-integration-test"
 SETTINGS = Settings(
     _env_file=None,
+    environment="development",
     jwt_secret_key=SecretStr("integration-test-secret-with-enough-entropy-32-bytes!"),
     mcp_server_url="http://mcp.integration.test/mcp",
     execution_grant_private_key=SecretStr(_GRANT_PRIVATE),

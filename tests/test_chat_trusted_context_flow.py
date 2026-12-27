@@ -43,6 +43,7 @@ PUBLIC_KEY = (KEY_DIR / "signer_a_public.pem").read_text(encoding="ascii")
 GRANT_KID = "trusted-context-flow"
 SETTINGS = Settings(
     _env_file=None,
+    environment="development",
     jwt_secret_key=SecretStr(SECRET),
     mcp_server_url="http://mcp.internal/mcp",
     execution_grant_private_key=SecretStr(PRIVATE_KEY),

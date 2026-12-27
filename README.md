@@ -102,7 +102,8 @@ fulfillment are not implemented.
 
 Customer API authentication uses a bearer JWT. The evaluation-token endpoint is
 for local development/demo identities only; it creates a backend user and
-profile and is not a production login system. The optional delivery point is
+profile and is not a production login system. It returns 404 unless
+`ENVIRONMENT=development`; the application defaults to production. The optional delivery point is
 validated and saved in that identity's profile. Tokens are kept in browser
 memory by the frontend and disappear on refresh.
 
@@ -169,6 +170,7 @@ The environment examples document variable names. For a local SQLite setup,
 set in `backend/.env`:
 
 ```dotenv
+ENVIRONMENT=development
 DATABASE_URL=sqlite+pysqlite:///./twiggy_genie.db
 MCP_SERVER_URL=http://127.0.0.1:8001/mcp
 CORS_ALLOWED_ORIGINS=["http://localhost:5173"]
@@ -320,7 +322,9 @@ evidence notes.
   menu, and cart panel integration is unavailable; Live chat can use backend
   tools when services and credentials are configured.
 - Evaluation tokens are development-only, expire, and are not production
-  authentication. Identity records are not automatically deleted.
+  authentication. The endpoint is disabled outside development, and this
+  repository does not yet include a production registration/login or customer
+  token-issuance flow. Identity records are not automatically deleted.
 - No payment or external fulfillment is implemented. Chat cancellation and
   tracking tools and public operator reconciliation are unavailable.
 - Do not assume all standalone Commerce writes are execution-grant protected;
@@ -336,3 +340,5 @@ only the explicitly selected synthetic catalog, and capture screenshots of
 restaurant discovery, menu, cart, and preview. Show scripted test evidence
 separately from live-model outcomes. Never include `.env` files, tokens, key
 material, database files, or private datasets in a submission. See `DEMO.md`.
+For Render and Vercel settings, deployment environment variables, and the safe
+database setup sequence, see [DEPLOYMENT.md](DEPLOYMENT.md).

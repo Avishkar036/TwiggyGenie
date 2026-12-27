@@ -16,7 +16,8 @@ class Settings(BaseSettings):
     """Settings shared by the API application."""
 
     app_name: str = "Twiggy Genie Commerce API"
-    environment: str = "development"
+    # Fail closed for developer-only routes if deployment forgets this setting.
+    environment: str = "production"
     database_url: str | None = None
     jwt_secret_key: SecretStr
     jwt_access_token_expire_seconds: int = 1800

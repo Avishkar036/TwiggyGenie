@@ -22,7 +22,11 @@ from backend.app.auth import get_auth_settings
 from backend.app.main import app
 
 TEST_SECRET = "n7F!q2L@v5R#x8C$k1M%p4W^z9B&h6D*"
-TEST_SETTINGS = Settings(_env_file=None, jwt_secret_key=SecretStr(TEST_SECRET))
+TEST_SETTINGS = Settings(
+    _env_file=None,
+    environment="development",
+    jwt_secret_key=SecretStr(TEST_SECRET),
+)
 ISSUER = TEST_SETTINGS.jwt_issuer
 AUDIENCE = TEST_SETTINGS.jwt_audience
 
@@ -116,6 +120,35 @@ def test_eval_token_creates_fresh_user_profile_and_standard_token(auth_context) 
         assert profile.allergens == payload["allergens"]
         assert profile.city == payload["city"]
         assert profile.budget == Decimal("450.25")
+
+
+@pytest.mark.parametrize("environment", ["production", "staging", "test"])
+def test_eval_token_is_hidden_outside_explicit_development(auth_context, environment: str) -> None:
+    client, session_factory, _ = auth_context
+    settings = Settings(
+        _env_file=None,
+        environment=environment,
+        jwt_secret_key=SecretStr(TEST_SECRET),
+    )
+    app.dependency_overrides[get_auth_settings] = lambda: settings
+
+    response = client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "allergens": [], "city": "Pune"},
+    )
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Not found"}
+    with session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(User)) == 0
+
+
+def test_application_environment_defaults_to_production() -> None:
+    settings = Settings(
+        _env_file=None,
+        jwt_secret_key=SecretStr(TEST_SECRET),
+    )
+    assert settings.environment == "production"
 
 
 @pytest.mark.parametrize("diet", ["veg", "jain", "eggetarian", "nonveg"])

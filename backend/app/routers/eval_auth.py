@@ -1,6 +1,6 @@
 """Evaluation-user token issuance route."""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from backend.app.auth import create_access_token, get_auth_settings
@@ -19,6 +19,11 @@ def create_evaluation_token(
     settings: Settings = Depends(get_auth_settings),
 ) -> TokenResponse:
     """Create a fresh evaluation user/profile and return its signed bearer token."""
+    if settings.environment.strip().casefold() != "development":
+        # This endpoint creates arbitrary authenticated identities and is only
+        # intended for an explicitly configured local development environment.
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+
     user = User()
     user.dietary_profile = DietaryProfile(
         diet=request.diet,

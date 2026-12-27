@@ -504,6 +504,7 @@ def test_postgres_confirmation_gated_chat_placement_is_atomic_and_idempotent(
     kid = "postgres-order-flow-test"
     settings = Settings(
         _env_file=None,
+        environment="development",
         jwt_secret_key=SecretStr("postgres-order-flow-test-secret-32-bytes!"),
         mcp_server_url="http://mcp.test/mcp",
         execution_grant_private_key=SecretStr(
@@ -785,6 +786,7 @@ def test_postgres_order_confirmation_failures_preserve_transaction_state(
     kid = "postgres-order-rejection-test"
     settings = Settings(
         _env_file=None,
+        environment="development",
         jwt_secret_key=SecretStr("postgres-order-rejection-test-secret-32!"),
         execution_grant_private_key=SecretStr(
             (key_dir / "signer_a_private.pem").read_text(encoding="ascii")
@@ -973,6 +975,7 @@ def test_postgres_confirmation_gated_chat_placement_is_atomic_and_idempotent(
     kid = "postgres-order-flow-test"
     settings = Settings(
         _env_file=None,
+        environment="development",
         jwt_secret_key=SecretStr("postgres-order-flow-test-secret-32-bytes!"),
         mcp_server_url="http://mcp.test/mcp",
         execution_grant_private_key=SecretStr(
