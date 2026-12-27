@@ -45,7 +45,10 @@ export class ChatApiError extends Error {
 
 export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
 
-export function apiEndpoint(baseUrl: string, path: '/api/agent/chat' | '/api/eval/token'): URL {
+export function apiEndpoint(
+  baseUrl: string,
+  path: '/api/agent/chat' | '/api/eval/token' | '/api/auth/demo-login' | '/api/profile/delivery-location',
+): URL {
   try {
     const base = new URL(baseUrl)
     if (!['http:', 'https:'].includes(base.protocol) || !base.hostname || base.username || base.password || base.search || base.hash || (base.pathname !== '/' && base.pathname !== '')) {

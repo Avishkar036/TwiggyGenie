@@ -1,9 +1,8 @@
 # Twiggy Genie frontend
 
-Responsive React + TypeScript chat UI built with Vite. Demo mode uses scripted
-responses. Explicit Live mode connects to the authenticated FastAPI chat
-endpoint after the user creates a temporary development evaluation identity.
-That identity is not a production login credential.
+Responsive React + TypeScript chat UI built with Vite. Offline Demo mode uses
+scripted responses. Explicit Live mode connects to the authenticated FastAPI
+chat endpoint after restricted demo-code sign-in.
 
 ## Local development
 
@@ -31,13 +30,17 @@ not replace JWT authentication.
 The mode selector starts in **Demo**. Demo remains local and deterministic; it
 does not claim to search live restaurants or place orders. Choose **Live** to
 use the authenticated API. Live sending stays disabled until you explicitly
-open **Dev access** and choose **Create temporary dev identity**. This calls
-`POST /api/eval/token`, creates a new evaluation user record in the backend
-database, and returns an expiring development token. Optional delivery latitude
-and longitude inputs are validated and saved on that temporary profile for order
-previews; enter both or leave both blank. The coordinates are never sent as chat
-body fields or exposed in the token response. This is not a production login and
-that backend user record is not automatically deleted.
+open **Demo access** and submit the restricted access code. This calls
+`POST /api/auth/demo-login`; the backend checks its server-side code digest,
+creates a fresh synthetic user, and returns a short-lived JWT. This is a
+shared-code demo gate, not general customer registration. The code is never
+stored in a Vite variable or URL, and the token stays in React memory only.
+The unrestricted `POST /api/eval/token` endpoint remains disabled outside
+development. A signed-in demo user can optionally save a bounded synthetic
+delivery location through the authenticated `PUT /api/profile/delivery-location`
+endpoint; the response does not echo coordinates, and they are not sent to the
+model. Demo identities are separate and do not share cart or conversation
+ownership.
 
 The token and the current Live conversation/session ID remain in React memory
 only. They are not stored in browser storage, cookies, or URLs. Refresh, clear,
@@ -70,8 +73,14 @@ and pending retry data are lost. The UI cannot recover or determine the outcome
 of an uncertain turn after refresh, so do not assume it had no backend effects.
 
 `src/services/chatApi.ts` implements the typed authenticated chat boundary.
-`VITE_API_BASE_URL` is a URL only, never a place for tokens or private backend
-secrets. Live mode can display confirmation-gated order placement after a
+`src/services/demoAuth.ts` contains code-based demo login and profile-location
+requests. `VITE_API_BASE_URL` is a URL only, never a place for tokens or private
+backend secrets. Demo login is disabled unless `DEMO_AUTH_ENABLED=true` and a
+server-only `DEMO_AUTH_ACCESS_CODE_SHA256` digest is configured. Failed
+attempts are stored in migration table `demo_auth_rate_limits` and serialized
+across backend workers with database row locks. Configure trusted proxy
+handling correctly so the ASGI client address is reliable; otherwise visitors
+may share a rate-limit bucket. Live mode can display confirmation-gated order placement after a
 Commerce preview; the customer must send the exact displayed confirmation phrase
 in that conversation. The backend checks the current preview, owner, and signed
 execution fence again. No payment or external fulfillment is performed.

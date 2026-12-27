@@ -321,10 +321,11 @@ evidence notes.
 - Frontend restaurant/menu/cart panels are fictional demo-only. Live catalog,
   menu, and cart panel integration is unavailable; Live chat can use backend
   tools when services and credentials are configured.
-- Evaluation tokens are development-only, expire, and are not production
-  authentication. The endpoint is disabled outside development, and this
-  repository does not yet include a production registration/login or customer
-  token-issuance flow. Identity records are not automatically deleted.
+- The unrestricted evaluation-token endpoint remains disabled outside
+  development. Restricted hosted Demo access is a shared-code demonstration,
+  not general customer authentication. Each successful login creates a new
+  synthetic user and a short-lived in-memory browser session. Synthetic user
+  records are not automatically deleted.
 - No payment or external fulfillment is implemented. Chat cancellation and
   tracking tools and public operator reconciliation are unavailable.
 - Do not assume all standalone Commerce writes are execution-grant protected;
@@ -342,3 +343,33 @@ separately from live-model outcomes. Never include `.env` files, tokens, key
 material, database files, or private datasets in a submission. See `DEMO.md`.
 For Render and Vercel settings, deployment environment variables, and the safe
 database setup sequence, see [DEPLOYMENT.md](DEPLOYMENT.md).
+
+## Restricted hosted Demo authentication (Phase 10A)
+
+Offline **Demo** mode remains scripted and requires no credentials. **Live**
+mode requires the separately configured restricted demo access code. The
+browser sends it only in the JSON body of `POST /api/auth/demo-login`; it is
+not included in a URL, Vite variable, source file, or application log. FastAPI
+checks its SHA-256 digest against `DEMO_AUTH_ACCESS_CODE_SHA256` using a
+constant-time digest comparison. Configure a high-entropy random code, not a
+memorable password. Failed attempts are counted in the migrated
+`demo_auth_rate_limits` table, with a database row lock shared across backend
+workers. The key is derived as an HMAC from the ASGI client address and server
+verifier. Configure trusted proxy handling correctly for the hosting platform;
+otherwise requests can share the proxy's rate-limit bucket.
+
+After login, the API creates a distinct synthetic user and returns a 15-minute
+JWT by default. The browser retains the JWT only in React memory. Sign out,
+expiry, or refresh clears it. An authenticated user can save a synthetic
+delivery point through `PUT /api/profile/delivery-location`; the response does
+not echo the coordinates, and the agent receives only server-controlled
+trusted profile configuration. A successful demo login does not approve or
+place an order. Existing explicit approval, one-use confirmation, grant, fence,
+snapshot and idempotency requirements remain in force.
+
+`POST /api/eval/token` remains hidden with HTTP 404 outside explicitly
+configured development. Do not enable `ENVIRONMENT=development` on Render.
+Hosted demo authentication is disabled by default and returns 404 unless
+`DEMO_AUTH_ENABLED=true` and a valid server-side verifier are configured.
+See the Phase 10A section in `ARCHITECTURE.md` and `DEPLOYMENT.md` for
+configuration and migration steps.

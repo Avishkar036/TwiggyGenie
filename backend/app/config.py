@@ -18,6 +18,12 @@ class Settings(BaseSettings):
     app_name: str = "Twiggy Genie Commerce API"
     # Fail closed for developer-only routes if deployment forgets this setting.
     environment: str = "production"
+    demo_auth_enabled: bool = False
+    demo_auth_access_code_sha256: str | None = None
+    demo_auth_max_failures: int = 5
+    demo_auth_window_seconds: int = 300
+    demo_auth_token_expire_seconds: int = 900
+    demo_auth_default_city: str = "Pune"
     database_url: str | None = None
     jwt_secret_key: SecretStr
     jwt_access_token_expire_seconds: int = 1800
@@ -117,8 +123,51 @@ class Settings(BaseSettings):
             raise ValueError("JWT access token lifetime must be between 60 and 86400 seconds")
         return value
 
+    @field_validator("demo_auth_access_code_sha256")
+    @classmethod
+    def validate_demo_auth_verifier(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            return None
+        if value is not None and re.fullmatch(r"[0-9a-fA-F]{64}", value) is None:
+            raise ValueError("DEMO_AUTH_ACCESS_CODE_SHA256 must be a SHA-256 hex digest")
+        return value.lower() if value is not None else None
+
+    @field_validator("demo_auth_max_failures")
+    @classmethod
+    def validate_demo_auth_max_failures(cls, value: int) -> int:
+        if not 1 <= value <= 100:
+            raise ValueError("DEMO_AUTH_MAX_FAILURES must be between 1 and 100")
+        return value
+
+    @field_validator("demo_auth_window_seconds")
+    @classmethod
+    def validate_demo_auth_window(cls, value: int) -> int:
+        if not 60 <= value <= 86_400:
+            raise ValueError("DEMO_AUTH_WINDOW_SECONDS must be between 60 and 86400")
+        return value
+
+    @field_validator("demo_auth_token_expire_seconds")
+    @classmethod
+    def validate_demo_auth_token_lifetime(cls, value: int) -> int:
+        if not 60 <= value <= 3_600:
+            raise ValueError("DEMO_AUTH_TOKEN_EXPIRE_SECONDS must be between 60 and 3600")
+        return value
+
+    @field_validator("demo_auth_default_city")
+    @classmethod
+    def validate_demo_auth_city(cls, value: str) -> str:
+        if not value.strip() or len(value) > 80:
+            raise ValueError("DEMO_AUTH_DEFAULT_CITY must be a nonempty city name")
+        return value.strip()
+
     @model_validator(mode="after")
     def validate_execution_grant_registry(self) -> Settings:
+        if self.demo_auth_enabled and self.demo_auth_access_code_sha256 is None:
+            raise ValueError("Enabled demo authentication requires DEMO_AUTH_ACCESS_CODE_SHA256")
+        if self.demo_auth_enabled and self.demo_auth_default_city.casefold() not in {
+            city.casefold() for city in self.supported_cities
+        }:
+            raise ValueError("DEMO_AUTH_DEFAULT_CITY must be included in SUPPORTED_CITIES")
         private_key = self.execution_grant_private_key
         active_kid = self.execution_grant_active_kid
         public_keys = self.execution_grant_public_keys

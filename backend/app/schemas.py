@@ -252,3 +252,12 @@ class TokenResponse(BaseModel):
     access_token: str
     token_type: Literal["bearer"] = "bearer"
     expires_in: int = Field(gt=0)
+
+
+class DeliveryLocationUpdate(BaseModel):
+    """Validated synthetic delivery point for the authenticated user's profile."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    delivery_latitude: Decimal = Field(ge=-90, le=90, allow_inf_nan=False, max_digits=9, decimal_places=6)
+    delivery_longitude: Decimal = Field(ge=-180, le=180, allow_inf_nan=False, max_digits=9, decimal_places=6)

@@ -20,7 +20,7 @@ function liveErrorMessage(error: unknown): string {
   if (!(error instanceof ChatApiError)) return 'The live chat request failed. No successful response was received.'
   switch (error.code) {
     case 'unauthorized':
-      return 'Development access expired or was rejected. This identity cannot continue its live session. Create a new temporary identity from Dev access.'
+      return 'Demo access expired or was rejected. This identity cannot continue its live session. Sign in again from Demo access.'
     case 'not_found':
       return 'This conversation session is unavailable and was not recreated. Start a new chat only if you want a separate session.'
     case 'conflict':
@@ -86,7 +86,7 @@ function App() {
     setRetryAllowed(false)
     setRequiresNewIdentity(false)
     completedTurnKeys.current.clear()
-    setLiveError(identity ? '' : 'Live mode needs an active development identity. Create one from Dev access.')
+    setLiveError(identity ? '' : 'Live mode needs an authenticated demo session. Sign in from Demo access.')
   }, [])
 
   useEffect(() => {
@@ -151,7 +151,7 @@ function App() {
     }
 
     if (!liveIdentity || liveIdentity.expiresAt <= Date.now()) {
-      setLiveError('Development access is missing or expired. Create a new temporary identity from Dev access.')
+      setLiveError('Demo access is missing or expired. Sign in from Demo access.')
       return
     }
 
@@ -178,7 +178,7 @@ function App() {
       setRetryTurn(null)
       setRetryAllowed(false)
       liveBlockedRef.current = requiresNewIdentity
-      setLiveError(requiresNewIdentity ? 'Create a new temporary development identity before sending again.' : '')
+      setLiveError(requiresNewIdentity ? 'Sign in with a fresh restricted demo session before sending again.' : '')
       completedTurnKeys.current.clear()
     }
     textareaRef.current?.focus()
@@ -193,7 +193,7 @@ function App() {
     if (sendingRef.current) return
     setMode(nextMode)
     if (nextMode === 'live' && !isIdentityValid) {
-      setLiveError('Create a temporary development identity from Dev access before sending in Live mode.')
+      setLiveError('Sign in to Demo access before sending in Live mode.')
     } else if (nextMode === 'live' && retryTurn) {
       // A failed turn remains blocked until the same-turn retry or a deliberate New chat.
       setLiveError(liveError || 'Resolve the previous live turn before continuing.')
@@ -268,9 +268,9 @@ function App() {
                 {mode === 'demo' ? (
                   <><span aria-hidden="true">✦</span> Demo only — no live restaurants or orders are connected.</>
                 ) : !isIdentityValid ? (
-                  'Create a temporary identity in Dev access to send a live turn.'
+                  'Sign in with restricted Demo access before sending a live turn.'
                 ) : requiresNewIdentity ? (
-                  'Create a new temporary development identity before sending again.'
+                  'Sign in with a fresh restricted demo session before sending again.'
                 ) : retryTurn ? (
                   'Resolve the previous turn with its same-key retry or start a new chat.'
                 ) : (

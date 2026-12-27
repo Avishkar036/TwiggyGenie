@@ -292,7 +292,16 @@ def test_jwt_secret_is_mandatory(monkeypatch) -> None:
 
 def test_missing_jwt_configuration_returns_service_unavailable(auth_context, monkeypatch) -> None:
     client, _, _ = auth_context
-    monkeypatch.setattr(auth_module, "get_settings", lambda: Settings(_env_file=None))
+    # The process may have production JWT settings. Exercise the missing-key
+    # path explicitly while keeping this unrestricted endpoint in development,
+    # where it reaches the authentication-configuration dependency.
+    monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setattr(
+        auth_module,
+        "get_settings",
+        lambda: Settings(_env_file=None, environment="development"),
+    )
     app.dependency_overrides[get_auth_settings] = lambda: auth_module.get_auth_settings()
     response = client.post(
         "/api/eval/token", json={"diet": "veg", "allergens": [], "city": "Pune"}

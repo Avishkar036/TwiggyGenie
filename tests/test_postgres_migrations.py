@@ -33,6 +33,7 @@ CONVERSATION_TABLES = {
     "conversation_sessions", "conversation_turns", "conversation_session_turn_claims",
     "conversation_turn_reconciliation_audits", "conversation_execution_fences",
 }
+DEMO_AUTH_TABLES = {"demo_auth_rate_limits"}
 ALLOWED_TEST_HOSTS = {
     "localhost", "127.0.0.1", "::1", "host.docker.internal", "postgres", "db",
 }
@@ -243,10 +244,10 @@ def test_postgres_fresh_alembic_chain_and_schema_are_idempotent(
         ) == "PLACED"
 
     command.upgrade(context.alembic, "head")
-    expected_tables = FOUNDATIONAL_TABLES | CONVERSATION_TABLES | {"alembic_version"}
+    expected_tables = FOUNDATIONAL_TABLES | CONVERSATION_TABLES | DEMO_AUTH_TABLES | {"alembic_version"}
     assert set(inspect(engine).get_table_names()) == expected_tables
     with engine.connect() as connection:
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "20261226_10"
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "20261226_11"
 
     # Verify representative SQLAlchemy type mappings on the PostgreSQL dialect.
     columns = {
@@ -289,6 +290,7 @@ def test_postgres_fresh_alembic_chain_and_schema_are_idempotent(
         "ck_conversation_execution_fences_generation_scope_kind_allowed",
         "ck_conversation_execution_fences_state_allowed",
         "ck_conversation_execution_fences_generation_scope_matches_association",
+        "ck_demo_auth_rate_limits_failed_attempts_nonnegative",
     }
     actual_checks = {
         item["name"] for table in expected_tables - {"alembic_version"}

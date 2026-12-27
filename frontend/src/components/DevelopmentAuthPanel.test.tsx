@@ -1,31 +1,44 @@
 // @vitest-environment jsdom
-import { act } from 'react'
+import { act, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DevelopmentAuthPanel, type DevelopmentIdentity } from './DevelopmentAuthPanel'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
-describe('DevelopmentAuthPanel', () => {
+describe('restricted Demo access panel', () => {
   let container: HTMLDivElement
   let root: Root
-  let identity: DevelopmentIdentity | null
-  let onIdentityChange: (identity: DevelopmentIdentity | null) => void
   let identityChanges: Array<DevelopmentIdentity | null>
 
-  const render = () => root.render(
-    <DevelopmentAuthPanel identity={identity} disabled={false} onIdentityChange={onIdentityChange} />,
-  )
+  const PanelHarness = () => {
+    const [identity, setIdentity] = useState<DevelopmentIdentity | null>(null)
+    return <DevelopmentAuthPanel identity={identity} disabled={false} onIdentityChange={(next) => {
+      identityChanges.push(next)
+      setIdentity(next)
+    }} />
+  }
+  const render = () => root.render(<PanelHarness />)
+  const setInput = (label: string, value: string) => {
+    const input = container.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)
+    if (!input) throw new Error(`${label} input missing`)
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+    setter?.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+  }
+  const click = async (label: string) => act(async () => {
+    Array.from(container.querySelectorAll('button')).find((item) => item.textContent?.trim() === label)?.click()
+    await Promise.resolve()
+    await Promise.resolve()
+  })
 
   beforeEach(() => {
     container = document.createElement('div')
     document.body.append(container)
     root = createRoot(container)
-    identity = null
     identityChanges = []
-    onIdentityChange = (next) => { identity = next; identityChanges.push(next) }
   })
-
   afterEach(() => {
     act(() => root.unmount())
     container.remove()
@@ -36,89 +49,59 @@ describe('DevelopmentAuthPanel', () => {
     vi.restoreAllMocks()
   })
 
-  it('requests a token only after explicit action and keeps it only in React memory', async () => {
-    const secret = 'evaluation-token-never-rendered-or-persisted'
+  it('requires explicit code submission and keeps the token in React memory only', async () => {
+    const token = 'private-bearer-token'
     const log = vi.spyOn(console, 'log')
-    const info = vi.spyOn(console, 'info')
-    const warn = vi.spyOn(console, 'warn')
-    const error = vi.spyOn(console, 'error')
-    const fetchMock = vi.fn(async () => ({
-      ok: true,
-      json: async () => ({ access_token: secret, token_type: 'bearer', expires_in: 1800 }),
-    } as Response))
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ access_token: token, token_type: 'bearer', expires_in: 900 }), { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
     await act(async () => { render() })
     expect(fetchMock).not.toHaveBeenCalled()
-
-    expect(container.textContent).toContain('not a production login')
-    const createButton = Array.from(container.querySelectorAll('button')).find((button) => button.textContent?.includes('Create temporary'))
-    await act(async () => {
-      createButton?.click()
-      await new Promise((resolve) => window.setTimeout(resolve, 0))
-    })
-
+    expect(container.textContent).toContain('Offline Demo mode is scripted')
+    expect(container.querySelector<HTMLButtonElement>('button')?.disabled).toBe(true)
+    setInput('Demo access code', 'private-access-code')
+    await click('Sign in to demo')
     expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(identityChanges).toHaveLength(2)
-    expect(identityChanges[0]).toBeNull()
-    expect(identityChanges[1]).toMatchObject({ token: secret })
-    expect(container.textContent).toContain('ready in memory')
-    expect(container.textContent).not.toContain(secret)
+    expect(identityChanges.at(-1)?.token).toBe(token)
+    expect(container.textContent).not.toContain(token)
+    expect(container.querySelector('[aria-label="Demo access code"]')).toBeNull()
     expect(localStorage.length).toBe(0)
     expect(sessionStorage.length).toBe(0)
     expect(document.cookie).toBe('')
     expect(log).not.toHaveBeenCalled()
-    expect(info).not.toHaveBeenCalled()
-    expect(warn).not.toHaveBeenCalled()
-    expect(error).not.toHaveBeenCalled()
   })
 
-  it('does not automatically request a replacement identity after a failure', async () => {
-    const fetchMock = vi.fn(async () => ({ ok: false, json: async () => ({ detail: 'private server data' }) } as Response))
-    vi.stubGlobal('fetch', fetchMock)
-    await act(async () => { render() })
-    const createButton = Array.from(container.querySelectorAll('button')).find((button) => button.textContent?.includes('Create temporary'))
-    await act(async () => {
-      createButton?.click()
-      await new Promise((resolve) => window.setTimeout(resolve, 0))
-    })
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(container.textContent).toContain('could not be completed')
-    expect(container.textContent).not.toContain('private server data')
-  })
-
-  it('sends a paired optional profile delivery point when creating the identity', async () => {
-    const requests: RequestInit[] = []
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      requests.push(init ?? {})
-      return ({
-      ok: true,
-      json: async () => ({ access_token: 'temporary', token_type: 'bearer', expires_in: 1800 }),
-      } as Response)
+  it('saves a synthetic location with the current bearer and signs out explicitly', async () => {
+    const requests: Array<[RequestInfo | URL, RequestInit | undefined]> = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push([input, init])
+      if (String(input).endsWith('/api/auth/demo-login')) {
+        return new Response(JSON.stringify({ access_token: 'profile-token', token_type: 'bearer', expires_in: 900 }), { status: 200 })
+      }
+      return new Response(null, { status: 204 })
     })
     vi.stubGlobal('fetch', fetchMock)
     await act(async () => { render() })
-    const latitude = container.querySelector<HTMLInputElement>('[aria-label="Delivery latitude"]')
-    const longitude = container.querySelector<HTMLInputElement>('[aria-label="Delivery longitude"]')
-    await act(async () => {
-      if (latitude) {
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
-        setter?.call(latitude, '18.5204')
-        latitude.dispatchEvent(new Event('input', { bubbles: true }))
-        latitude.dispatchEvent(new Event('change', { bubbles: true }))
-      }
-      if (longitude) {
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
-        setter?.call(longitude, '73.8567')
-        longitude.dispatchEvent(new Event('input', { bubbles: true }))
-        longitude.dispatchEvent(new Event('change', { bubbles: true }))
-      }
-    })
-    const createButton = Array.from(container.querySelectorAll('button')).find((button) => button.textContent?.includes('Create temporary'))
-    await act(async () => {
-      createButton?.click()
-      await new Promise((resolve) => window.setTimeout(resolve, 0))
-    })
-    const request = JSON.parse(String(requests[0]?.body))
-    expect(request).toMatchObject({ delivery_latitude: 18.5204, delivery_longitude: 73.8567 })
+    setInput('Demo access code', 'code')
+    await click('Sign in to demo')
+    setInput('Delivery latitude', '18.5204')
+    setInput('Delivery longitude', '73.8567')
+    await click('Save delivery location')
+    expect(requests).toHaveLength(2)
+    expect(String(requests[1][0])).toContain('/api/profile/delivery-location')
+    expect(new Headers(requests[1][1]?.headers).get('Authorization')).toBe('Bearer profile-token')
+    expect(requests[1][1]?.body).toBe(JSON.stringify({ delivery_latitude: 18.5204, delivery_longitude: 73.8567 }))
+    await click('Sign out')
+    expect(identityChanges.at(-1)).toBeNull()
+  })
+
+  it('shows a safe generic auth error and does not keep the entered code in the input', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ detail: 'sensitive internal error' }), { status: 401 })))
+    await act(async () => { render() })
+    setInput('Demo access code', 'rejected-code')
+    await click('Sign in to demo')
+    expect(container.textContent).toContain('Demo access could not be verified')
+    expect(container.textContent).not.toContain('sensitive internal error')
+    expect(container.querySelector<HTMLInputElement>('[aria-label="Demo access code"]')?.value).toBe('')
+    expect(container.textContent).not.toContain('rejected-code')
   })
 })

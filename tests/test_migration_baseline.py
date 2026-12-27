@@ -86,6 +86,7 @@ def test_empty_sqlite_database_upgrades_to_head_with_historical_schema(
             "conversation_session_turn_claims",
             "conversation_turn_reconciliation_audits",
             "conversation_execution_fences",
+            "demo_auth_rate_limits",
             "alembic_version",
         } <= names
 
@@ -162,7 +163,7 @@ def test_empty_sqlite_database_upgrades_to_head_with_historical_schema(
         assert fks["order_confirmations"]["fk_order_confirmations_cart_user"]["constrained_columns"] == ["cart_id", "user_id"]
 
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261226_10"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261226_11"
             assert connection.execute(text("PRAGMA integrity_check")).scalar_one() == "ok"
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
             triggers = set(connection.execute(text(
@@ -180,7 +181,7 @@ def test_empty_sqlite_database_upgrades_to_head_with_historical_schema(
             }
         command.upgrade(config, "head")
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261226_10"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261226_11"
             assert {
                 table: connection.execute(text(f'SELECT count(*) FROM "{table}"')).scalar_one()
                 for table in names
@@ -390,7 +391,7 @@ def test_existing_revision_08_database_is_not_rebaselined(tmp_path, monkeypatch)
             }
             assert after["users"] == before["users"]
             assert after["restaurants"] == before["restaurants"]
-            assert after["version"] == "20261226_10"
+            assert after["version"] == "20261226_11"
             assert connection.execute(text("PRAGMA integrity_check")).scalar_one() == "ok"
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
     finally:
@@ -407,7 +408,7 @@ def test_empty_baseline_can_downgrade_and_reupgrade(tmp_path, monkeypatch) -> No
         assert not (set(inspect(engine).get_table_names()) & FOUNDATIONAL_TABLES)
         command.upgrade(config, "head")
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261226_10"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261226_11"
             assert connection.execute(text("PRAGMA integrity_check")).scalar_one() == "ok"
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
     finally:
@@ -481,7 +482,7 @@ def test_profile_delivery_location_upgrade_preserves_revision_08_profiles(tmp_pa
             assert tuple(after[:5]) == tuple(before)
             assert after.delivery_latitude is None and after.delivery_longitude is None
             assert connection.execute(text("SELECT count(*) FROM users WHERE id = :id"), {"id": user_id}).scalar_one() == 1
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261226_10"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261226_11"
             assert connection.execute(text("PRAGMA integrity_check")).scalar_one() == "ok"
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
     finally:
@@ -522,9 +523,39 @@ def test_revision_08_upgrade_preserves_profiles_and_adds_chat_placement_links(tm
             assert tuple(profile_after[:5]) == tuple(profile_before)
             assert profile_after.delivery_latitude is None
             assert profile_after.delivery_longitude is None
-            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "20261226_10"
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "20261226_11"
             assert connection.scalar(text("PRAGMA integrity_check")) == "ok"
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
+    finally:
+        engine.dispose()
+
+
+def test_demo_auth_rate_limit_revision_creates_shared_counter_schema(tmp_path, monkeypatch) -> None:
+    database_path = (tmp_path / "demo-auth-rate-limit.sqlite").resolve()
+    config, database_url = _alembic_config(database_path, monkeypatch)
+    engine = create_database_engine(database_url)
+    try:
+        command.upgrade(config, "head")
+        inspector = inspect(engine)
+        columns = {item["name"]: item for item in inspector.get_columns("demo_auth_rate_limits")}
+        assert set(columns) == {"bucket_key", "window_started_at", "failed_attempts"}
+        assert columns["bucket_key"]["nullable"] is False
+        assert columns["window_started_at"]["nullable"] is False
+        assert columns["failed_attempts"]["nullable"] is False
+        assert {item["name"] for item in inspector.get_check_constraints("demo_auth_rate_limits")} == {
+            "ck_demo_auth_rate_limits_failed_attempts_nonnegative"
+        }
+        with engine.begin() as connection:
+            connection.execute(text(
+                "INSERT INTO demo_auth_rate_limits (bucket_key, window_started_at, failed_attempts) "
+                "VALUES (:key, CURRENT_TIMESTAMP, 0)"
+            ), {"key": "a" * 64})
+        with pytest.raises(IntegrityError):
+            with engine.begin() as connection:
+                connection.execute(text(
+                    "INSERT INTO demo_auth_rate_limits (bucket_key, window_started_at, failed_attempts) "
+                    "VALUES (:key, CURRENT_TIMESTAMP, -1)"
+                ), {"key": "b" * 64})
     finally:
         engine.dispose()
 

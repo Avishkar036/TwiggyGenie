@@ -26,7 +26,7 @@ describe('chat mode integration', () => {
     root = createRoot(container)
     Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() })
     fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      if (String(input).endsWith('/api/eval/token')) {
+      if (String(input).endsWith('/api/auth/demo-login')) {
         return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
       }
       return new Response(JSON.stringify(liveResponse), { status: 200 })
@@ -51,9 +51,21 @@ describe('chat mode integration', () => {
   const click = async (name: string) => act(async () => { button(name)?.click(); await settle() })
   const chooseMode = async (mode: 'Demo' | 'Live') => click(mode)
 
+  const fillCode = () => {
+    const input = container.querySelector<HTMLInputElement>('[aria-label="Demo access code"]')
+    if (!input) throw new Error('Demo access code input is missing')
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+    setter?.call(input, 'synthetic-test-code')
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+  }
+
   const createIdentity = async () => {
-    await act(async () => { container.querySelector('summary')?.click() })
-    const create = Array.from(container.querySelectorAll('button')).find((item) => item.textContent?.includes('Create temporary'))
+    if (!container.querySelector('details')?.open) {
+      await act(async () => { container.querySelector('summary')?.click() })
+    }
+    await act(async () => { fillCode() })
+    const create = Array.from(container.querySelectorAll('button')).find((item) => item.textContent?.includes('Sign in to demo'))
     await act(async () => {
       create?.click()
       await settle()
@@ -141,7 +153,7 @@ describe('chat mode integration', () => {
   it.each(['network', '503'])('resends an explicit %s retry with the exact payload and renders a replay only once', async (failure) => {
     let chatCount = 0
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      if (String(input).endsWith('/api/eval/token')) {
+      if (String(input).endsWith('/api/auth/demo-login')) {
         return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
       }
       chatCount += 1
@@ -171,7 +183,7 @@ describe('chat mode integration', () => {
   it('retries a failed follow-up with its exact session ID, key, and body without an automatic retry', async () => {
     let chatCount = 0
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      if (String(input).endsWith('/api/eval/token')) {
+      if (String(input).endsWith('/api/auth/demo-login')) {
         return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
       }
       chatCount += 1
@@ -205,7 +217,7 @@ describe('chat mode integration', () => {
   it('keeps a 409 turn blocked until explicit Start new chat and never retries or silently creates a key', async () => {
     let chatCount = 0
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      if (String(input).endsWith('/api/eval/token')) {
+      if (String(input).endsWith('/api/auth/demo-login')) {
         return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
       }
       chatCount += 1
@@ -245,7 +257,7 @@ describe('chat mode integration', () => {
     let finishFirstRequest: ((response: Response) => void) | undefined
     let chatCount = 0
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      if (String(input).endsWith('/api/eval/token')) {
+      if (String(input).endsWith('/api/auth/demo-login')) {
         return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
       }
       chatCount += 1
@@ -268,7 +280,7 @@ describe('chat mode integration', () => {
     expect(button('Live')?.disabled).toBe(true)
     expect(container.querySelector('.new-chat-button')?.hasAttribute('disabled')).toBe(true)
     expect(container.querySelector('.topbar__new-chat')?.hasAttribute('disabled')).toBe(true)
-    expect(Array.from(container.querySelectorAll('.dev-auth__actions button')).some((item) => item.textContent?.includes('Create another') && (item as HTMLButtonElement).disabled)).toBe(true)
+    expect(button('Sign out')?.disabled).toBe(true)
     expect(container.querySelector('.loading-row[role="status"]')?.getAttribute('aria-label')).toBe('Waiting for the live chat service')
     await act(async () => { finishFirstRequest?.(new Response(JSON.stringify(liveResponse), { status: 200 })); await settle() })
     expect(container.querySelectorAll('.message--user')).toHaveLength(1)
@@ -316,7 +328,7 @@ describe('chat mode integration', () => {
   it('clears the previous Live session when an evaluation identity is replaced', async () => {
     let tokenNumber = 0
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      if (String(input).endsWith('/api/eval/token')) {
+      if (String(input).endsWith('/api/auth/demo-login')) {
         tokenNumber += 1
         return new Response(JSON.stringify({ access_token: `token-${tokenNumber}`, token_type: 'bearer', expires_in: 1800 }), { status: 200 })
       }
@@ -327,7 +339,8 @@ describe('chat mode integration', () => {
     await createIdentity()
     await submit('first identity turn')
     expect(container.textContent).toContain('first identity turn')
-    await click('Create another dev identity')
+    await click('Sign out')
+    await createIdentity()
     expect(container.textContent).not.toContain('first identity turn')
     await submit('new identity turn')
     const calls = chatCalls()
@@ -340,7 +353,7 @@ describe('chat mode integration', () => {
     let tokenNumber = 0
     let chatCount = 0
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      if (String(input).endsWith('/api/eval/token')) {
+      if (String(input).endsWith('/api/auth/demo-login')) {
         tokenNumber += 1
         return new Response(JSON.stringify({ access_token: `identity-token-${tokenNumber}`, token_type: 'bearer', expires_in: 1800 }), { status: 200 })
       }
@@ -364,7 +377,7 @@ describe('chat mode integration', () => {
 
     await submit('blocked while identity is rejected')
     expect(chatCalls()).toHaveLength(2)
-    await click('Create temporary dev identity')
+    await createIdentity()
     await submit('fresh identity conversation')
 
     const callsAfterReplacement = chatCalls()
@@ -377,14 +390,14 @@ describe('chat mode integration', () => {
   })
 
   it.each([
-    [401, 'Development access expired or was rejected.'],
+    [401, 'Demo access expired or was rejected.'],
     [404, 'conversation session is unavailable'],
     [409, 'in progress or unresolved'],
     [422, 'live chat request was invalid'],
     [503, 'temporarily unavailable'],
   ])('handles HTTP %s without treating it as success or leaking server details', async (status, safeText) => {
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      if (String(input).endsWith('/api/eval/token')) {
+      if (String(input).endsWith('/api/auth/demo-login')) {
         return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
       }
       return new Response(JSON.stringify({ detail: 'backend secret and raw traceback' }), { status })
@@ -405,9 +418,10 @@ describe('chat mode integration', () => {
       expect(container.textContent).toContain('This identity cannot continue its live session')
       await act(async () => { container.querySelector('.new-chat-button')?.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
       expect(container.querySelector('textarea')?.disabled).toBe(true)
-      expect(container.textContent).toContain('Create a new temporary development identity')
-      expect(button('Create temporary dev identity')).toBeDefined()
-      await click('Create temporary dev identity')
+      expect(container.textContent).toContain('Sign in to demo')
+      expect(button('Sign in to demo')).toBeDefined()
+      await act(async () => { fillCode() })
+      await createIdentity()
       expect(container.querySelector('textarea')?.disabled).toBe(false)
     }
   })
@@ -415,7 +429,7 @@ describe('chat mode integration', () => {
   it('does not persist the development token or session state in browser storage', async () => {
     const secret = 'evaluation-token-memory-only'
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      if (String(input).endsWith('/api/eval/token')) {
+      if (String(input).endsWith('/api/auth/demo-login')) {
         return new Response(JSON.stringify({ access_token: secret, token_type: 'bearer', expires_in: 1800 }), { status: 200 })
       }
       return new Response(JSON.stringify(liveResponse), { status: 200 })
@@ -498,7 +512,7 @@ describe('chat mode integration', () => {
   it('isolates the Demo cart from Live chat and preserves Live auth, session, and same-key retry', async () => {
     let chatCount = 0
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      if (String(input).endsWith('/api/eval/token')) {
+      if (String(input).endsWith('/api/auth/demo-login')) {
         return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
       }
       chatCount += 1
@@ -530,7 +544,7 @@ describe('chat mode integration', () => {
     expect(fetchMock).not.toHaveBeenCalled()
 
     await createIdentity()
-    expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/api/eval/token'))).toHaveLength(1)
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/api/auth/demo-login'))).toHaveLength(1)
     await submit('first live turn after Demo browsing')
     await submit('live follow-up uses backend session')
     expect(chatCalls()).toHaveLength(2)

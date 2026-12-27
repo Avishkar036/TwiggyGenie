@@ -114,7 +114,7 @@ After Vercel creates the production domain, set FastAPI's
 `["https://<actual-project>.vercel.app"]`. Add a custom domain as another exact
 HTTPS origin. Wildcards are rejected. Add preview domains individually if
 needed; otherwise do not allow preview builds to access production data.
-Redeploy FastAPI after changing CORS. CORS allows the browser's POST and its
+Redeploy FastAPI after changing CORS. CORS allows the browser's POST and PUT plus its
 Authorization, Content-Type, and Idempotency-Key headers; it does not replace
 JWT authentication.
 
@@ -165,19 +165,107 @@ requires verifying the new database target before migration.
 4. Do not turn on `ENVIRONMENT=development` in production. The eval token route
    mints new user identities without production login controls; it is disabled
    in production and all non-development environments.
-5. There is no production registration/login or customer token issuance flow in
-   this repository. With evaluation-token minting disabled, a new public
-   customer cannot obtain a JWT through this application. Add or integrate a
+5. Restricted synthetic Demo login is described below. It is a shared-code
+   demo gate, not general customer authentication. Add or integrate a
    production identity provider before opening the frontend to general
    customers; do not re-enable the public eval route as a workaround.
 6. Use same-region Render networking between services when available. If using
    public service URLs, use HTTPS. MCP calls still require a customer bearer;
    protected writes also validate execution grants and active fences.
-7. No repository-level rate limiting is implemented. Configure platform/edge
-   abuse protection before broad public traffic.
+7. Failed demo-code attempts are rate-limited in PostgreSQL through a shared
+   table and row locks. This does not replace platform/edge abuse protection
+   for broad public traffic.
 8. Never replay UNCERTAIN turns or attempt orders during setup. The successful
    live placement was a single synthetic demo order; payment and fulfillment
    are not implemented.
+
+## Phase 10A restricted Demo login rollout
+
+The new backend endpoint is separate from `/api/eval/token`. Keep
+`ENVIRONMENT=production`; the evaluation endpoint continues to return 404.
+The demo endpoint remains disabled until explicitly configured. Add these
+variables to the FastAPI Render service only:
+
+| Variable | Value |
+| --- | --- |
+| `DEMO_AUTH_ENABLED` | `true` only when you intentionally open restricted synthetic demo access; default is `false` |
+| `DEMO_AUTH_ACCESS_CODE_SHA256` | SHA-256 hex digest of a high-entropy code; server-side only |
+| `DEMO_AUTH_MAX_FAILURES` | Optional, default `5` failures per client bucket |
+| `DEMO_AUTH_WINDOW_SECONDS` | Optional, default `300` seconds |
+| `DEMO_AUTH_TOKEN_EXPIRE_SECONDS` | Optional, default `900` seconds; allowed `60`–`3600` |
+| `DEMO_AUTH_DEFAULT_CITY` | Optional, default `Pune` |
+
+Generate the code on a trusted PowerShell machine. The following copies only
+the actual code to the clipboard and prints only the digest for the Render
+secret field:
+
+```powershell
+$bytes = [byte[]]::new(32)
+[Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+$demoCode = [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+$digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($demoCode))).ToLowerInvariant()
+Set-Clipboard -Value $demoCode
+Remove-Variable bytes
+$digest
+```
+
+Share the clipboard code with intended demo reviewers over a private channel;
+do not put it in Git, an issue, a URL, a screenshot, or `VITE_*`. Rotate by
+generating a new code and digest and updating the Render secret. The code is a
+shared demo credential, so anyone who receives it can obtain a separate
+synthetic user and access the enabled API as that user until the token expires.
+
+### Migration and in-place backend update
+
+Revision `20261226_11` creates only `demo_auth_rate_limits`; it does not alter
+catalog, user, cart, or order data. Before deployment, confirm the configured
+`DATABASE_URL` identity with the database identity command above. Configure the
+Render pre-deploy command to:
+
+```bash
+python -m alembic -c alembic.ini upgrade head
+```
+
+Then deploy the FastAPI code to the existing Render service. Do not enable
+`DEMO_AUTH_ENABLED` until the migration reaches head and the service passes
+health and auth checks. MCP needs no demo-code secret and no change to its
+RS256 verifier configuration. Keep the execution-grant private key on FastAPI
+only. Do not change PostgreSQL, MCP, or order settings as part of enabling
+demo auth.
+
+### New Vercel preview without touching the submitted deployment
+
+Keep the submitted project and its existing deployment unchanged. In the
+existing Vercel project, create a **Preview** deployment from the feature
+branch (or a dedicated preview branch); do not promote it to Production and do
+not alter, delete, or reassign the submitted deployment-specific hostname.
+Vercel gives the new deployment a separate URL. Set `VITE_API_BASE_URL` for
+the Preview environment to the existing FastAPI HTTPS origin before building.
+Add that exact preview origin to FastAPI's `CORS_ALLOWED_ORIGINS`; do not use a
+wildcard. If the preview hostname is generated after build, add the exact
+origin and redeploy only the backend configuration. Leave the Production
+Vercel deployment and its URL untouched.
+
+### Verification sequence
+
+1. Check FastAPI `/health`, the database identity, and Alembic head `20261226_11`.
+2. With `DEMO_AUTH_ENABLED=false`, verify demo login returns 404 and eval login
+   remains 404 in production.
+3. Enable the feature only after inserting the verifier. Verify a wrong code
+   returns a generic failure, repeated failures receive 429, and a correct
+   code returns a short-lived bearer.
+4. Sign in twice and verify the authenticated subjects differ. Use each token
+   to confirm cart/user isolation.
+5. Save a synthetic location in the authenticated profile and verify the
+   response does not return coordinates. Then run only synthetic discovery,
+   cart, preview, explicit confirmation, and placement checks in a dedicated
+   demo database. Never use a real catalog or payment provider.
+6. Confirm a new or ambiguous chat turn cannot place an order without the
+   normal current-turn approval and one-use Commerce confirmation. Check
+   `GET /api/orders/sessions/{session_id}/placement-status` for recovery; do
+   not retry uncertain placement.
+7. Verify the new Vercel Preview works with its exact CORS origin. Do not
+   change or promote the original submitted Vercel deployment.
 
 ## Provider documentation
 

@@ -568,3 +568,42 @@ link is in use because dropping those links would remove the durable recovery
 association. No frontend API or control was added for order placement in this
 increment; Live chat can display the assistant's explicit preview and placement
 responses. No frontend network call directly places an order.
+
+### Phase 10A restricted Demo authentication
+
+The public evaluation-token route (`POST /api/eval/token`) remains available
+only when `ENVIRONMENT=development`; production/staging requests receive 404.
+Hosted restricted Demo access uses a separate `POST /api/auth/demo-login`
+route. It is disabled unless `DEMO_AUTH_ENABLED=true` and
+`DEMO_AUTH_ACCESS_CODE_SHA256` is configured in the backend environment. The
+browser sends a user-entered high-entropy shared demo code in a JSON body. The
+server hashes the candidate and compares the digest in constant time; the
+verifier is not compiled into Vite or returned to clients. Login errors are
+generic. A successful login creates a fresh synthetic `User` and dietary
+profile, then returns the normal customer JWT with a separately configurable
+short demo lifetime. The customer JWT is still distinct from RS256 execution
+grants.
+
+Failed authentication attempts are stored in `demo_auth_rate_limits`, added
+by Alembic revision `20261226_11`. Fixed-window counters are keyed using an
+HMAC of the ASGI client address and the server-side verifier, and updated
+inside a database transaction with a row lock, so they are shared across
+workers. The database must be PostgreSQL or SQLite. Behind a reverse proxy,
+the ASGI server must obtain client addresses only from trusted proxy headers;
+without that, multiple visitors can share the proxy's bucket and a few bad
+attempts can temporarily throttle other demo visitors. Do not trust arbitrary
+client-supplied forwarding headers or use wildcard proxy trust.
+
+`PUT /api/profile/delivery-location` requires the normal customer JWT, accepts
+only a bounded coordinate pair, updates only that authenticated user's
+`DietaryProfile`, returns no coordinate fields, and never changes chat history.
+The chat route continues to supply validated location only through private
+trusted graph configuration; raw coordinates do not enter model prompts or
+persisted messages. The access code grants synthetic demo identity only. It
+does not bypass user ownership, Commerce confirmation, exact cart snapshot,
+execution-grant, ACTIVE-fence, explicit approval, or idempotent placement
+checks. No payment or fulfillment is introduced.
+
+For setup, verifier generation, migration, and a safe Vercel preview process,
+see `DEPLOYMENT.md`. The originally submitted Vercel deployment remains a
+separate immutable deployment; this change does not alter or redeploy it.

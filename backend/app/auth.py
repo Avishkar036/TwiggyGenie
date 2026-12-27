@@ -29,10 +29,17 @@ def get_auth_settings() -> Settings:
         ) from exc
 
 
-def create_access_token(user_id: UUID, settings: Settings, *, now: datetime | None = None) -> str:
+def create_access_token(
+    user_id: UUID,
+    settings: Settings,
+    *,
+    now: datetime | None = None,
+    expires_in_seconds: int | None = None,
+) -> str:
     """Sign a minimal token containing only identity and validation claims."""
     issued_at = now or datetime.now(UTC)
-    expires_at = issued_at + timedelta(seconds=settings.jwt_access_token_expire_seconds)
+    lifetime = settings.jwt_access_token_expire_seconds if expires_in_seconds is None else expires_in_seconds
+    expires_at = issued_at + timedelta(seconds=lifetime)
     claims = {
         "sub": str(user_id),
         "iat": issued_at,

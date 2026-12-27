@@ -133,6 +133,19 @@ class User(TimestampMixin, Base):
     )
 
 
+class DemoAuthRateLimit(Base):
+    """Durable fixed-window failed-login counters shared by API workers."""
+
+    __tablename__ = "demo_auth_rate_limits"
+    __table_args__ = (
+        CheckConstraint("failed_attempts >= 0", name="failed_attempts_nonnegative"),
+    )
+
+    bucket_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    window_started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    failed_attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+
+
 class DietaryProfile(TimestampMixin, Base):
     """A user's dietary preferences and allergen exclusions."""
 

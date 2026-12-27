@@ -63,6 +63,17 @@ def test_cors_allows_only_configured_origin_and_chat_headers() -> None:
             for header in ("authorization", "content-type", "idempotency-key"):
                 assert header in allowed.headers["access-control-allow-headers"].lower()
 
+            profile_update = client.options(
+                "/api/profile/delivery-location",
+                headers={
+                    "Origin": FRONTEND_ORIGIN,
+                    "Access-Control-Request-Method": "PUT",
+                    "Access-Control-Request-Headers": "authorization,content-type",
+                },
+            )
+            assert profile_update.status_code == 200
+            assert "PUT" in profile_update.headers["access-control-allow-methods"]
+
             disallowed = client.options(
                 "/api/agent/chat",
                 headers={
