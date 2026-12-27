@@ -48,7 +48,8 @@ _FORBIDDEN_KEYS = frozenset({
 _SENSITIVE_TEXT = re.compile(
     r"(?i)(?:\bbearer\s+\S+|\beyJ[\w-]*\.[\w-]+\.[\w-]+\b|https?://\S+|"
     r"(?<!\w)[+-]?\d{1,2}\.\d{4,}\s*,\s*[+-]?\d{1,3}\.\d{4,}(?!\w)|"
-    r"\b(?:delivery|drop[ -]?off)\s+(?:address|location)\b|"
+    r"\b(?:lat(?:itude)?)\s*[:=]?\s*[+-]?\d{1,2}(?:\.\d+)?\s*[,;]?\s*"
+    r"(?:and\s+)?(?:lon(?:gitude)?|lng)\s*[:=]?\s*[+-]?\d{1,3}(?:\.\d+)?\b|"
     r"\b\d{1,6}\s+[\w.'-]+(?:\s+[\w.'-]+){0,4}\s+(?:street|st|road|rd|avenue|ave|lane|ln|drive|dr|boulevard|blvd)\b|"
     r"[\"']?(?:user_?id|cart_?id|order_?id|confirmation_?id|mcp_(?:server_)?url|authorization|"
     r"access_?token|refresh_?token|api_?key|groq_?api_?key|secret|password|"
@@ -58,6 +59,44 @@ _SENSITIVE_TEXT = re.compile(
     r"latitude|longitude|coordinates?|delivery_?address|address|high_?value_?ack(?:nowledged|nowledgement)?|"
     r"confirmation_?(?:accepted|acknowledged|acknowledgement))[\"']?\s*[:=])"
 )
+_NAMED_COORDINATE_INPUT = re.compile(
+    r"(?i)\b(?:lat(?:itude)?)\s*[:=]?\s*[+-]?\d{1,2}(?:\.\d+)?\s*[,;]?\s*"
+    r"(?:and\s+)?(?:lon(?:gitude)?|lng)\s*[:=]?\s*[+-]?\d{1,3}(?:\.\d+)?\b"
+)
+_COORDINATE_PAIR_INPUT = re.compile(
+    r"(?i)(?<![\w.])(?:\b(?:lat(?:itude)?)\s*[:=]?\s*)?"
+    r"[+-]?\d{1,2}\.\d{4,}\s*[,;]\s*"
+    r"(?:\b(?:lon(?:gitude)?|lng)\s*[:=]?\s*)?[+-]?\d{1,3}\.\d{4,}(?!\w)"
+)
+
+
+_ADDRESS_TEXT = re.compile(
+    r"(?i)\b\d{1,6}\s+[\w.'-]+(?:\s+[\w.'-]+){0,4}\s+"
+    r"(?:street|st|road|rd|avenue|ave|lane|ln|drive|dr|boulevard|blvd)\b"
+)
+_CREDENTIAL_TEXT = re.compile(r"(?i)(?:\bbearer\s+\S+|\beyJ[\w-]*\.[\w-]*\.[\w-]+\b|https?://\S+)")
+
+
+def _sensitive_text_reason(value: str) -> str:
+    if _NAMED_COORDINATE_INPUT.search(value) or _COORDINATE_PAIR_INPUT.search(value):
+        return "coordinate_pattern"
+    if _ADDRESS_TEXT.search(value):
+        return "address_pattern"
+    if _CREDENTIAL_TEXT.search(value):
+        return "credential_pattern"
+    return "sensitive_field"
+
+
+def sanitize_conversation_message(message: str) -> str:
+    """Remove user-supplied coordinate values before graph input or persistence.
+
+    Delivery coordinates are never trusted from chat text. The graph receives only
+    the authenticated profile location through private server configuration.
+    """
+    if not isinstance(message, str) or len(message) > MAX_MESSAGE_CHARS:
+        raise InvalidConversationState("Conversation message is invalid or too large.")
+    sanitized = _NAMED_COORDINATE_INPUT.sub("[delivery coordinates omitted]", message)
+    return _COORDINATE_PAIR_INPUT.sub("[delivery coordinates omitted]", sanitized)
 
 
 class ConversationSessionError(RuntimeError):
@@ -74,6 +113,10 @@ class ConversationSessionVersionConflict(ConversationSessionError):
 
 class InvalidConversationState(ConversationSessionError):
     """Conversation state is malformed or contains data that must not persist."""
+
+    def __init__(self, message: str, *, reason_code: str = "state_invariant") -> None:
+        super().__init__(message)
+        self.diagnostic_reason = reason_code
 
 
 class StoredConversationState(BaseModel):
@@ -219,8 +262,12 @@ def _validate_json_value(value: Any, *, depth: int = 0) -> None:
             raise InvalidConversationState("Conversation state contains a non-finite number.")
         return
     if isinstance(value, str):
-        if len(value) > MAX_MESSAGE_CHARS or _SENSITIVE_TEXT.search(value):
-            raise InvalidConversationState("Conversation state contains disallowed text.")
+        if len(value) > MAX_MESSAGE_CHARS:
+            raise InvalidConversationState("Conversation state contains disallowed text.", reason_code="content_too_large")
+        if _SENSITIVE_TEXT.search(value):
+            raise InvalidConversationState(
+                "Conversation state contains disallowed text.", reason_code=_sensitive_text_reason(value)
+            )
         return
     if isinstance(value, list):
         if len(value) > 2_000:
@@ -229,8 +276,10 @@ def _validate_json_value(value: Any, *, depth: int = 0) -> None:
             _validate_json_value(item, depth=depth + 1)
         return
     if isinstance(value, dict):
-        if len(value) > 2_000 or any(not isinstance(key, str) or not _safe_key(key) for key in value):
-            raise InvalidConversationState("Conversation state contains a disallowed field.")
+        if len(value) > 2_000:
+            raise InvalidConversationState("Conversation state contains a disallowed field.", reason_code="state_too_large")
+        if any(not isinstance(key, str) or not _safe_key(key) for key in value):
+            raise InvalidConversationState("Conversation state contains a disallowed field.", reason_code="sensitive_field")
         for item in value.values():
             _validate_json_value(item, depth=depth + 1)
         return
@@ -238,15 +287,25 @@ def _validate_json_value(value: Any, *, depth: int = 0) -> None:
 
 
 def _message_content(value: Any) -> str:
-    if not isinstance(value, str) or len(value) > MAX_MESSAGE_CHARS or _SENSITIVE_TEXT.search(value):
-        raise InvalidConversationState("Conversation message is invalid or contains disallowed text.")
+    if not isinstance(value, str):
+        raise InvalidConversationState("Conversation message is invalid or contains disallowed text.", reason_code="invalid_content_type")
+    if len(value) > MAX_MESSAGE_CHARS:
+        raise InvalidConversationState("Conversation message is invalid or contains disallowed text.", reason_code="content_too_large")
+    if _SENSITIVE_TEXT.search(value):
+        raise InvalidConversationState(
+            "Conversation message is invalid or contains disallowed text.", reason_code=_sensitive_text_reason(value)
+        )
     return value
 
 
 def _message_identity(value: Any) -> str:
     """Accept bounded opaque message IDs without persisting recognizable secrets."""
-    if not isinstance(value, str) or not value or len(value) > 256 or _SENSITIVE_TEXT.search(value):
-        raise InvalidConversationState("Conversation message identity is invalid.")
+    if not isinstance(value, str) or not value or len(value) > 256:
+        raise InvalidConversationState("Conversation message identity is invalid.", reason_code="invalid_message_identity")
+    if _SENSITIVE_TEXT.search(value):
+        raise InvalidConversationState(
+            "Conversation message identity is invalid.", reason_code=_sensitive_text_reason(value)
+        )
     return value
 
 
@@ -261,7 +320,12 @@ def _tool_message_content(tool_name: str, value: Any) -> Any:
             raise InvalidConversationState("Tool result is too large.")
     else:
         raise InvalidConversationState("Tool result content is invalid.")
-    _validate_tool_summary(tool_name, value)
+    try:
+        _validate_tool_summary(tool_name, value)
+    except InvalidConversationState as exc:
+        if exc.diagnostic_reason != "state_invariant":
+            raise
+        raise InvalidConversationState("Tool result summary is invalid.", reason_code="tool_summary_invalid") from None
     return value
 
 
@@ -452,7 +516,7 @@ def _encode_messages(messages: Any, *, supported_cities: Any = None) -> list[dic
     message_ids: set[str] = set()
     for message in messages:
         if not isinstance(message, (HumanMessage, AIMessage, ToolMessage)):
-            raise InvalidConversationState("Only HumanMessage, AIMessage, and ToolMessage are supported.")
+            raise InvalidConversationState("Only HumanMessage, AIMessage, and ToolMessage are supported.", reason_code="invalid_message_role")
         message_id = getattr(message, "id", None)
         if message_id is None:
             message_id = str(uuid4())
@@ -468,7 +532,7 @@ def _encode_messages(messages: Any, *, supported_cities: Any = None) -> list[dic
             encoded.append({"type": "human", "id": message_id, "content": _message_content(message.content)})
         elif isinstance(message, AIMessage):
             if message.invalid_tool_calls:
-                raise InvalidConversationState("Malformed tool calls cannot be stored.")
+                raise InvalidConversationState("Malformed tool calls cannot be stored.", reason_code="invalid_tool_sequence")
             content = _message_content(message.content)
             tool_calls: list[dict[str, Any]] = []
             for call in message.tool_calls:
@@ -482,7 +546,7 @@ def _encode_messages(messages: Any, *, supported_cities: Any = None) -> list[dic
                     or call["name"] not in _EXECUTABLE_TOOL_NAMES
                     or not isinstance(call.get("args"), dict)
                 ):
-                    raise InvalidConversationState("Malformed or disallowed tool call cannot be stored.")
+                    raise InvalidConversationState("Malformed or disallowed tool call cannot be stored.", reason_code="invalid_tool_sequence")
                 _validate_tool_call_args(call["name"], call["args"], supported_cities=supported_cities)
                 calls[call["id"]] = call["name"]
                 tool_calls.append({
@@ -492,9 +556,9 @@ def _encode_messages(messages: Any, *, supported_cities: Any = None) -> list[dic
         elif isinstance(message, ToolMessage):
             call_id = message.tool_call_id
             if not isinstance(call_id, str) or call_id not in calls or call_id in replies:
-                raise InvalidConversationState("Tool result has no unique matching tool call.")
+                raise InvalidConversationState("Tool result has no unique matching tool call.", reason_code="invalid_tool_sequence")
             if message.name is not None and message.name != calls[call_id]:
-                raise InvalidConversationState("Tool result name does not match its tool call.")
+                raise InvalidConversationState("Tool result name does not match its tool call.", reason_code="invalid_tool_sequence")
             content = _tool_message_content(calls[call_id], message.content)
             replies.add(call_id)
             encoded.append({"type": "tool", "id": message_id, "content": content, "tool_call_id": call_id,
@@ -502,7 +566,7 @@ def _encode_messages(messages: Any, *, supported_cities: Any = None) -> list[dic
         else:
             raise InvalidConversationState("Only HumanMessage, AIMessage, and ToolMessage are supported.")
     if set(calls) != replies:
-        raise InvalidConversationState("Every stored tool call must have exactly one linked result.")
+        raise InvalidConversationState("Every stored tool call must have exactly one linked result.", reason_code="invalid_tool_sequence")
     return encoded
 
 

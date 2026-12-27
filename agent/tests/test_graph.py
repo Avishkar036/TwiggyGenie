@@ -463,6 +463,7 @@ async def test_preview_coordinate_provenance_fail_closed(monkeypatch,trusted,mod
 @pytest.mark.anyio
 @pytest.mark.parametrize("selection,model_id,expected", [
     ("Find food in Pune. Please add Paneer Tikka", "D0001", True),
+    ("Find food in Pune. Please add two Paneer Tikkas", "D0001", True),
     ("Find food in Pune. Please add Paneer Tikka", "D9999", False),
     ("Find food in Pune. Show me vegetarian options", "D0001", False),
 ])

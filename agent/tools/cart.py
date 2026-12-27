@@ -14,6 +14,7 @@ from langchain_core.tools.structured import StructuredTool
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from agent.mcp_client import MCPClientArgumentError, MCPClientError, call_mcp_tool
+from agent.chat_diagnostics import emit_chat_stage, mark_commerce_mutation_confirmed
 from agent.tools._decimals import parse_finite_decimal
 
 
@@ -182,7 +183,10 @@ async def add_to_cart(dish_id: str, quantity: int, *, config: RunnableConfig) ->
         raise CartToolError("Cart update is unavailable.") from None
     except Exception:
         raise CartToolError("Cart update is unavailable.") from None
-    return _decode_cart(result)
+    decoded = _decode_cart(result)
+    emit_chat_stage("after_tool_result")
+    mark_commerce_mutation_confirmed()
+    return decoded
 
 
 async def view_cart(*, config: RunnableConfig) -> dict[str, Any]:

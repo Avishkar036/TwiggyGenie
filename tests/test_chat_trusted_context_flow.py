@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+import logging
 from decimal import Decimal
 from uuid import uuid4
 
@@ -21,6 +22,7 @@ from backend.app.models import (
     ConversationExecutionFence,
     ConversationSession,
     ConversationTurn,
+    ConversationSessionTurnClaim,
     DietaryProfile,
 )
 from backend.app.routers import agent_chat
@@ -52,14 +54,18 @@ class ScriptedModel:
 
     async def ainvoke(self, messages):
         self.prompts.append(list(messages))
-        return self.replies.pop(0)
+        reply = self.replies.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
 
 
 def _tool(name: str, args: dict, call_id: str) -> AIMessage:
     return AIMessage(content="", tool_calls=[{"type": "tool_call", "name": name, "args": args, "id": call_id}])
 
 
-def test_authenticated_chat_menu_add_and_preview_use_server_trusted_context(tmp_path, monkeypatch):
+def test_authenticated_chat_menu_add_and_preview_use_server_trusted_context(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="agent.chat_diagnostics")
     engine = create_database_engine(f"sqlite+pysqlite:///{tmp_path / 'trusted-context.sqlite'}")
     Base.metadata.create_all(engine)
     factory = create_session_factory(engine)
@@ -71,14 +77,15 @@ def test_authenticated_chat_menu_add_and_preview_use_server_trusted_context(tmp_
     app.dependency_overrides[get_db] = override_db
     app.dependency_overrides[get_auth_settings] = lambda: SETTINGS
     calls = []
+    cart_snapshots = []
     restaurant = {
-        "id": "R001", "name": "Leaf Kitchen", "city": "Pune", "cuisine": "Indian",
+        "id": "R901", "name": "Fictional Sprout Kitchen", "city": "Pune", "cuisine": "Indian",
         "description": "Synthetic test restaurant", "lat": "18.52", "lng": "73.85",
         "rating": "4.5", "open_hours": "10-22", "is_open": True, "price_band": 2,
     }
     dish = {
-        "id": "D0001", "restaurant_id": "R001", "name": "Paneer Tikka", "veg_type": "veg",
-        "jain_friendly": True, "spice_level": 1, "allergens": [], "price": "210.00",
+        "id": "D9002", "restaurant_id": "R901", "name": "Fictional Garden Rice Bowl", "veg_type": "veg",
+        "jain_friendly": True, "spice_level": 0, "allergens": [], "price": "165.00",
         "prep_minutes": 15, "rating": "4.5",
     }
 
@@ -91,20 +98,22 @@ def test_authenticated_chat_menu_add_and_preview_use_server_trusted_context(tmp_
             payload = {"restaurant": restaurant, "dishes": [dish]}
         elif name in {"add_to_cart", "view_cart"}:
             payload = {
-                "id": str(uuid4()), "user_id": str(uuid4()), "restaurant_id": "R001",
-                "status": "active", "version": 1,
-                "items": [{"id": str(uuid4()), "dish_id": "D0001", "quantity": 1, "unit_price": "210.00"}],
+                "id": str(uuid4()), "user_id": str(uuid4()), "restaurant_id": "R901",
+                "status": "active", "version": 2,
+                "items": [{"id": str(uuid4()), "dish_id": "D9002", "quantity": 2, "unit_price": "165.00"}],
                 "created_at": "2026-12-26T10:00:00Z", "updated_at": "2026-12-26T10:00:00Z",
-                "subtotal": "210.00", "validation_warnings": [],
+                "subtotal": "330.00", "validation_warnings": [],
             }
+            if name == "add_to_cart":
+                cart_snapshots.append(payload)
         elif name == "preview_order":
             assert args["delivery_latitude"] == "18.520400"
             assert args["delivery_longitude"] == "73.856700"
             payload = {
                 "restaurant": restaurant,
-                "items": [{"dish_id": "D0001", "dish_name": "Paneer Tikka", "quantity": 1,
-                           "unit_price": "210.00", "line_total": "210.00"}],
-                "subtotal": "210.00", "currency": "INR", "requires_explicit_confirmation": False,
+                "items": [{"dish_id": "D9002", "dish_name": "Fictional Garden Rice Bowl", "quantity": 2,
+                           "unit_price": "165.00", "line_total": "330.00"}],
+                "subtotal": "330.00", "currency": "INR", "requires_explicit_confirmation": False,
                 "delivery_latitude": args["delivery_latitude"], "delivery_longitude": args["delivery_longitude"],
                 "confirmation_id": str(uuid4()), "confirmation_expires_at": "2026-12-26T10:05:00+00:00",
             }
@@ -118,12 +127,14 @@ def test_authenticated_chat_menu_add_and_preview_use_server_trusted_context(tmp_
     monkeypatch.setattr(orders, "call_mcp_tool", fake_mcp)
     model = ScriptedModel([
         _tool("search_restaurants", {"city": "Pune", "veg_available": True}, "search-1"),
-        _tool("get_menu", {"restaurant_id": "R001", "veg_type": "veg"}, "menu-1"),
-        AIMessage(content="I found Paneer Tikka at Leaf Kitchen."),
-        _tool("add_to_cart", {"dish_id": "D0001", "quantity": 1}, "cart-1"),
-        AIMessage(content="Paneer Tikka was added to your cart."),
+        _tool("get_menu", {"restaurant_id": "R901", "veg_type": "veg", "jain_friendly": True}, "menu-1"),
+        AIMessage(content="I found Fictional Garden Rice Bowl at Fictional Sprout Kitchen."),
+        _tool("add_to_cart", {"dish_id": "D9002", "quantity": 2}, "cart-1"),
+        AIMessage(content="Two Fictional Garden Rice Bowls were added to your cart."),
+        _tool("view_cart", {}, "view-cart-1"),
         _tool("preview_order", {"delivery_latitude": 999, "delivery_longitude": 999}, "preview-1"),
-        AIMessage(content="Your cart preview is ready."),
+        AIMessage(content=("The preview confirms two Fictional Garden Rice Bowls at \u20b9165 each, "
+                           "for a \u20b9330 subtotal. It provides no delivery fee or ETA, and no order was placed.")),
     ])
     monkeypatch.setattr(agent_chat, "create_agent_graph", lambda: create_agent_graph(model=model))
 
@@ -145,47 +156,204 @@ def test_authenticated_chat_menu_add_and_preview_use_server_trusted_context(tmp_
                 assert profile is not None and profile.delivery_latitude == Decimal("18.5204")
                 assert profile.delivery_longitude == Decimal("73.8567")
             headers = {"Authorization": f"Bearer {token}"}
-            first = client.post("/api/agent/chat", json={"message": "Find vegetarian food in Pune"},
+            first = client.post("/api/agent/chat", json={"message": "Find Jain-friendly vegetarian restaurants in Pune."},
                                 headers={**headers, "Idempotency-Key": str(uuid4())})
             assert first.status_code == 200, first.text
             session_id = first.json()["session_id"]
-            second = client.post("/api/agent/chat", json={"message": "Please add Paneer Tikka", "session_id": session_id},
+            second = client.post("/api/agent/chat", json={
+                "message": "Add 2 Fictional Garden Rice Bowls from Fictional Sprout Kitchen to my cart.",
+                "session_id": session_id,
+            },
                                  headers={**headers, "Idempotency-Key": str(uuid4())})
             assert second.status_code == 200, second.text
-            third = client.post("/api/agent/chat", json={"message": "Preview my order", "session_id": session_id},
-                                headers={**headers, "Idempotency-Key": str(uuid4())})
+            assert second.json()["assistant_message"] == "Two Fictional Garden Rice Bowls were added to your cart."
+            third = client.post("/api/agent/chat", json={
+                "message": "Show my current cart and preview using my saved delivery location. Do not place the order.",
+                "session_id": session_id,
+            }, headers={**headers, "Idempotency-Key": str(uuid4())})
             assert third.status_code == 200, third.text
-            assert third.json()["assistant_message"] == "Your cart preview is ready."
+            assert third.json()["assistant_message"] == (
+                "The preview confirms two Fictional Garden Rice Bowls at \u20b9165 each, "
+                "for a \u20b9330 subtotal. It provides no delivery fee or ETA, and no order was placed."
+            )
 
         assert [item[1] for item in calls] == [
-            "search_restaurants", "get_menu", "add_to_cart", "preview_order"
+            "search_restaurants", "get_menu", "add_to_cart", "view_cart", "preview_order"
         ]
         assert calls[0][2]["city"] == "Pune" and calls[0][2]["veg_available"] is True
-        assert calls[1][2]["veg_type"] == "veg"
+        assert calls[1][2] == {"restaurant_id": "R901", "veg_type": "veg", "jain_friendly": True, "skip": 0, "limit": 20}
         assert all(item[3] for item in calls), "MCP calls must carry an internally bound signed grant"
-        assert calls[2][2] == {"dish_id": "D0001", "quantity": 1}
-        assert calls[3][2] == {
+        assert calls[2][2] == {"dish_id": "D9002", "quantity": 2}
+        assert cart_snapshots[0]["items"][0]["quantity"] == 2
+        assert cart_snapshots[0]["subtotal"] == "330.00"
+        assert not any(item[1] == "place_order" for item in calls)
+        assert calls[4][2] == {
             "delivery_latitude": "18.520400", "delivery_longitude": "73.856700", "high_value_confirmed": False,
         }
         model_text = " ".join(str(prompt) for prompt in model.prompts)
         assert "18.520400" not in model_text and "73.856700" not in model_text
+        assert "18.5204" not in model_text and "73.8567" not in model_text
         assert "Bearer " not in model_text
+        assert "confirmation_id" not in model_text
+        system_text = " ".join(
+            message.content for prompt in model.prompts for message in prompt
+            if getattr(message, "type", None) == "system" and isinstance(message.content, str)
+        )
+        assert "saved_delivery_location_available=true" in system_text
+        assert "never ask the customer to type coordinates" in system_text.lower()
         with factory() as db:
             session = db.get(ConversationSession, __import__("uuid").UUID(session_id))
             assert session is not None
             persisted = str(session.conversation_state)
             assert "confirmation_id" not in persisted
             assert "delivery_latitude" not in persisted
+            assert "18.5204" not in persisted and "73.8567" not in persisted
             turns = list(db.scalars(select(ConversationTurn).order_by(ConversationTurn.created_at)))
             assert len(turns) == 3 and all(turn.status == "COMPLETED" for turn in turns)
+            assert session.version == 3
             fences = list(db.scalars(select(ConversationExecutionFence).where(
                 ConversationExecutionFence.turn_id.in_([turn.id for turn in turns])
             )))
             assert len(fences) == 3 and all(fence.state == "FINISHED" for fence in fences)
+        diagnostic_text = caplog.text
+        for stage in ("before_graph", "graph_invocation", "after_tool_result", "model_continuation",
+                      "response_validation", "persistence", "finalization", "finalization_committed"):
+            assert f"stage={stage}" in diagnostic_text
+        assert "commerce_mutation_confirmed=true" in diagnostic_text
+        assert "finalization_committed=true" in diagnostic_text
+        assert "Bearer " not in diagnostic_text
+        assert "Fictional Garden Rice" not in diagnostic_text
     finally:
         app.dependency_overrides.clear()
         engine.dispose()
 
+
+
+def test_post_cart_model_failure_emits_safe_diagnostics_and_keeps_turn_uncertain(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="agent.chat_diagnostics")
+    engine = create_database_engine(f"sqlite+pysqlite:///{tmp_path / 'post-cart-failure.sqlite'}")
+    Base.metadata.create_all(engine)
+    factory = create_session_factory(engine)
+
+    def override_db():
+        with factory() as db:
+            yield db
+
+    app.dependency_overrides[get_db] = override_db
+    app.dependency_overrides[get_auth_settings] = lambda: SETTINGS
+    calls = []
+    restaurant = {
+        "id": "R901", "name": "Fictional Sprout Kitchen", "city": "Pune", "cuisine": "Indian",
+        "description": "Synthetic test restaurant", "lat": "18.52", "lng": "73.85",
+        "rating": "4.5", "open_hours": "10-22", "is_open": True, "price_band": 2,
+    }
+    dish = {
+        "id": "D9002", "restaurant_id": "R901", "name": "Fictional Garden Rice Bowl", "veg_type": "veg",
+        "jain_friendly": True, "spice_level": 0, "allergens": [], "price": "165.00",
+        "prep_minutes": 12, "rating": "4.4",
+    }
+
+    async def fake_mcp(url, authorization, name, args):
+        calls.append((name, dict(args), bool(execution_grant_for_mcp_url(url))))
+        if name == "search_restaurants":
+            payload = [restaurant]
+        elif name == "get_menu":
+            payload = {"restaurant": restaurant, "dishes": [dish]}
+        elif name == "add_to_cart":
+            payload = {
+                "id": str(uuid4()), "user_id": str(uuid4()), "restaurant_id": "R901",
+                "status": "active", "version": 2,
+                "items": [{"id": str(uuid4()), "dish_id": "D9002", "quantity": 2, "unit_price": "165.00"}],
+                "created_at": "2026-12-27T10:00:00Z", "updated_at": "2026-12-27T10:00:00Z",
+                "subtotal": "330.00", "validation_warnings": [],
+            }
+        else:
+            raise AssertionError(f"unexpected tool {name}")
+        return SimpleNamespace(is_error=False, structured_content=payload, content=[])
+
+    monkeypatch.setattr(restaurants, "call_mcp_tool", fake_mcp)
+    monkeypatch.setattr(menu, "call_mcp_tool", fake_mcp)
+    monkeypatch.setattr(cart, "call_mcp_tool", fake_mcp)
+    model = ScriptedModel([
+        _tool("search_restaurants", {"city": "Pune", "veg_available": True}, "search-fail-1"),
+        _tool("get_menu", {"restaurant_id": "R901", "veg_type": "veg", "jain_friendly": True}, "menu-fail-1"),
+        AIMessage(content="I found Fictional Garden Rice Bowl at Fictional Sprout Kitchen."),
+        _tool("add_to_cart", {"dish_id": "D9002", "quantity": 2}, "cart-fail-1"),
+        RuntimeError("DO_NOT_LOG_EXCEPTION_DETAIL credential=DO_NOT_LOG_CREDENTIAL"),
+    ])
+    monkeypatch.setattr(agent_chat, "create_agent_graph", lambda: create_agent_graph(model=model))
+
+    try:
+        with TestClient(app, raise_server_exceptions=False) as client:
+            identity = client.post("/api/eval/token", json={
+                "diet": "veg", "allergens": [], "city": "Pune", "budget": "1000.00",
+                "delivery_latitude": 18.5204, "delivery_longitude": 73.8567,
+            })
+            assert identity.status_code == 200
+            bearer = identity.json()["access_token"]
+            headers = {"Authorization": f"Bearer {bearer}"}
+            first = client.post("/api/agent/chat", json={
+                "message": "Find Jain-friendly vegetarian restaurants in Pune.",
+            }, headers={**headers, "Idempotency-Key": str(uuid4())})
+            assert first.status_code == 200, first.text
+            session_id = first.json()["session_id"]
+            failed_key = str(uuid4())
+            failed = client.post("/api/agent/chat", json={
+                "message": "Add 2 Fictional Garden Rice Bowls from Fictional Sprout Kitchen to my cart.",
+                "session_id": session_id,
+            }, headers={**headers, "Idempotency-Key": failed_key})
+            assert failed.status_code == 503
+            assert failed.json() == {"detail": "Agent service is temporarily unavailable"}
+
+        assert [name for name, _args, _grant in calls] == ["search_restaurants", "get_menu", "add_to_cart"]
+        assert sum(name == "add_to_cart" for name, _args, _grant in calls) == 1
+        assert all(grant for _name, _args, grant in calls)
+        assert not any(name in {"place_order", "cancel_order", "track_order"} for name, _args, _grant in calls)
+
+        with factory() as db:
+            session = db.get(ConversationSession, __import__("uuid").UUID(session_id))
+            turns = list(db.scalars(select(ConversationTurn).where(
+                ConversationTurn.session_id == __import__("uuid").UUID(session_id)
+            ).order_by(ConversationTurn.created_at)))
+            assert session is not None and session.version == 1
+            assert len(turns) == 2
+            failed_turn = turns[-1]
+            assert failed_turn.status == "UNCERTAIN" and failed_turn.completed_response is None
+            fence = db.scalar(select(ConversationExecutionFence).where(
+                ConversationExecutionFence.turn_id == failed_turn.id
+            ))
+            claim = db.scalar(select(ConversationSessionTurnClaim).where(
+                ConversationSessionTurnClaim.active_turn_id == failed_turn.id,
+                ConversationSessionTurnClaim.session_id == session.id,
+                ConversationSessionTurnClaim.user_id == failed_turn.user_id,
+            ))
+            assert fence is not None and fence.state == "REVOKED"
+            assert claim is not None
+
+        failure_records = [record.getMessage() for record in caplog.records
+                           if record.name == "agent.chat_diagnostics" and "event=failure" in record.getMessage()]
+        assert len(failure_records) == 1
+        diagnostic = failure_records[0]
+        correlation_id = diagnostic.split("correlation_id=", 1)[1].split(" ", 1)[0]
+        assert len(correlation_id) == 36
+        lifecycle_records = [record.getMessage() for record in caplog.records
+                             if record.name == "agent.chat_diagnostics"]
+        assert any(f"correlation_id={correlation_id} event=stage stage=after_tool_result" in record
+                   for record in lifecycle_records)
+        assert any(f"correlation_id={correlation_id} event=stage stage=model_continuation" in record
+                   for record in lifecycle_records)
+        assert "stage=model_continuation" in diagnostic
+        assert "exception_class=RuntimeError" in diagnostic
+        assert "exception_category=unexpected" in diagnostic
+        assert "commerce_mutation_confirmed=true" in diagnostic
+        assert "finalization_committed=false" in diagnostic
+        assert "DO_NOT_LOG_EXCEPTION_DETAIL" not in caplog.text
+        assert "DO_NOT_LOG_CREDENTIAL" not in caplog.text
+        assert bearer not in caplog.text and "Bearer " not in caplog.text
+        assert "Fictional Garden Rice Bowls" not in caplog.text
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
 
 def test_missing_profile_location_blocks_preview_but_allows_the_chat_turn(tmp_path, monkeypatch):
     engine = create_database_engine(f"sqlite+pysqlite:///{tmp_path / 'no-location.sqlite'}")
@@ -225,6 +393,7 @@ def test_missing_profile_location_blocks_preview_but_allows_the_chat_turn(tmp_pa
             assert "Set a validated delivery point" in response.json()["assistant_message"]
         assert called == []
         model_text = " ".join(str(prompt) for prompt in model.prompts)
+        assert "saved_delivery_location_available=false" in model_text
         assert "18.5" not in model_text and "73.8" not in model_text
     finally:
         app.dependency_overrides.clear()

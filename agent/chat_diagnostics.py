@@ -1,0 +1,114 @@
+"""Request-local, content-free diagnostics for authenticated chat execution."""
+
+from __future__ import annotations
+
+from contextvars import ContextVar, Token
+from dataclasses import dataclass, field
+import logging
+import re
+from uuid import uuid4
+
+_logger = logging.getLogger("agent.chat_diagnostics")
+
+
+@dataclass(slots=True)
+class ChatDiagnosticContext:
+    correlation_id: str = field(default_factory=lambda: str(uuid4()))
+    stage: str = "before_graph"
+    commerce_mutation_confirmed: bool = False
+    finalization_committed: bool = False
+
+
+_CURRENT: ContextVar[ChatDiagnosticContext | None] = ContextVar("chat_diagnostic_context", default=None)
+
+
+def bind_chat_diagnostics(context: ChatDiagnosticContext) -> Token[ChatDiagnosticContext | None]:
+    return _CURRENT.set(context)
+
+
+def reset_chat_diagnostics(token: Token[ChatDiagnosticContext | None]) -> None:
+    _CURRENT.reset(token)
+
+
+def emit_chat_stage(stage: str) -> None:
+    context = _CURRENT.get()
+    if context is None:
+        return
+    context.stage = stage
+    _logger.info(
+        "agent_chat_diagnostic correlation_id=%s event=stage stage=%s commerce_mutation_confirmed=%s finalization_committed=%s",
+        context.correlation_id,
+        stage,
+        str(context.commerce_mutation_confirmed).lower(),
+        str(context.finalization_committed).lower(),
+    )
+
+
+def mark_commerce_mutation_confirmed() -> None:
+    context = _CURRENT.get()
+    if context is None:
+        return
+    context.commerce_mutation_confirmed = True
+    _logger.info(
+        "agent_chat_diagnostic correlation_id=%s event=commerce_mutation_confirmed stage=%s commerce_mutation_confirmed=true finalization_committed=%s",
+        context.correlation_id,
+        context.stage,
+        str(context.finalization_committed).lower(),
+    )
+
+
+def mark_finalization_committed() -> None:
+    context = _CURRENT.get()
+    if context is None:
+        return
+    context.finalization_committed = True
+    emit_chat_stage("finalization_committed")
+
+
+def _exception_category(exc: BaseException) -> str:
+    if isinstance(getattr(exc, "diagnostic_reason", None), str):
+        return "state_validation"
+    module = type(exc).__module__
+    if module.startswith(("groq", "langchain_groq")):
+        return "model_provider"
+    if module.startswith("sqlalchemy"):
+        return "persistence"
+    if module.startswith(("langgraph", "langchain")):
+        return "graph_runtime"
+    if module.startswith("agent"):
+        return "agent_tool"
+    if isinstance(exc, (ValueError, TypeError, KeyError)):
+        return "validation_or_state"
+    return "unexpected"
+
+
+def log_chat_failure(exc: BaseException) -> None:
+    context = _CURRENT.get()
+    if context is None:
+        return
+    exception_class = type(exc).__name__
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", exception_class) is None:
+        exception_class = "UnknownException"
+    diagnostic_reason = getattr(exc, "diagnostic_reason", None)
+    if isinstance(diagnostic_reason, str) and re.fullmatch(r"[a-z_]{1,48}", diagnostic_reason):
+        # Only fixed diagnostic fields are emitted; rejected content is never logged.
+        _logger.error(
+            "agent_chat_diagnostic correlation_id=%s event=validation_failure stage=%s exception_class=%s exception_category=%s reason_code=%s commerce_mutation_confirmed=%s finalization_committed=%s",
+            context.correlation_id,
+            context.stage,
+            exception_class,
+            _exception_category(exc),
+            diagnostic_reason,
+            str(context.commerce_mutation_confirmed).lower(),
+            str(context.finalization_committed).lower(),
+        )
+        return
+    _logger.error(
+        "agent_chat_diagnostic correlation_id=%s event=failure stage=%s exception_class=%s exception_category=%s commerce_mutation_confirmed=%s finalization_committed=%s",
+        context.correlation_id,
+        context.stage,
+        exception_class,
+        _exception_category(exc),
+        str(context.commerce_mutation_confirmed).lower(),
+        str(context.finalization_committed).lower(),
+    )

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1008,6 +1009,37 @@ def test_chat_rejects_blank_message(chat_context):
     assert response.status_code == 422
 
 
+@pytest.mark.parametrize(("summary", "reason_code"), [
+    pytest.param("Preview summary: 18.5204, 73.8567", "coordinate_pattern", id="coordinates"),
+    pytest.param("Delivery to 12 Main Street", "address_pattern", id="address"),
+    pytest.param("Bearer test-only-secret-value", "credential_pattern", id="credential"),
+    pytest.param("confirmation_id: test-only-confirmation-value", "sensitive_field", id="confirmation"),
+])
+def test_sensitive_response_validation_logs_only_safe_reason_code(chat_context, monkeypatch, caplog, summary, reason_code):
+    client, factory = chat_context
+    _, token = _user(factory, "Pune")
+
+    class FakeGraph:
+        async def ainvoke(self, state, config):
+            return {"messages": [*state["messages"], AIMessage(content=summary)],
+                    "conversation_stage": "responding"}
+
+    monkeypatch.setattr(agent_chat, "create_agent_graph", lambda: FakeGraph())
+    caplog.set_level(logging.ERROR, logger="agent.chat_diagnostics")
+    response = client.post("/api/agent/chat", json={"message": "Preview my cart"},
+                           headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 503
+    failure_lines = [line for line in caplog.text.splitlines() if "event=validation_failure" in line]
+    assert len(failure_lines) == 1
+    assert f"reason_code={reason_code}" in failure_lines[0]
+    assert "correlation_id=" in failure_lines[0] and "stage=response_validation" in failure_lines[0]
+    assert "exception_class=InvalidConversationState" in failure_lines[0]
+    assert "exception_category=state_validation" in failure_lines[0]
+    assert "commerce_mutation_confirmed=false" in failure_lines[0]
+    assert "finalization_committed=false" in failure_lines[0]
+    assert summary not in caplog.text
+
+
 def test_chat_builds_server_config_and_returns_minimal_response(chat_context,monkeypatch):
     client,factory=chat_context
     _,token=_user(factory,"Pune")
@@ -1028,7 +1060,8 @@ def test_chat_builds_server_config_and_returns_minimal_response(chat_context,mon
     assert body["assistant_message"]=="Which dish do you prefer?"
     cfg=seen["config"]["configurable"]
     assert cfg=={"mcp_url":"http://mcp.internal/mcp","authorization":f"Bearer {token}",
-                 "trusted_profile_city":"Pune","supported_cities":SETTINGS.supported_cities}
+                 "trusted_profile_city":"Pune","supported_cities":SETTINGS.supported_cities,
+                 "saved_delivery_location_available":False}
     assert len(seen["messages"])==1 and isinstance(seen["messages"][0],HumanMessage)
     serialized=response.text+repr(seen["messages"])
     assert token not in serialized and "mcp.internal" not in serialized and "user_id" not in body

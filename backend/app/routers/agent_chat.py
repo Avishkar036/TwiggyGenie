@@ -24,6 +24,7 @@ from backend.app.services.conversation_sessions import (
     deserialize_conversation_state,
     load_conversation_session,
     save_conversation_state,
+    sanitize_conversation_message,
     serialize_conversation_state,
 )
 from backend.app.services.conversation_turns import (
@@ -151,6 +152,15 @@ async def chat(
     claim_acquired = False
     reserved_turn_id: UUID | None = None
     turn_owner_id: UUID | None = None
+    from agent.chat_diagnostics import (
+        ChatDiagnosticContext,
+        bind_chat_diagnostics,
+        emit_chat_stage,
+        log_chat_failure,
+        mark_finalization_committed,
+        reset_chat_diagnostics,
+    )
+    diagnostic_token = bind_chat_diagnostics(ChatDiagnosticContext())
     try:
         try:
             request_fingerprint = fingerprint_chat_request(body.message, body.session_id)
@@ -194,10 +204,18 @@ async def chat(
         profile_city = profile.city if profile is not None else None
         supported = {city.casefold(): city for city in settings.supported_cities}
         validated_city = supported.get(profile_city.strip().casefold()) if isinstance(profile_city, str) else None
+        saved_delivery_location_available = bool(
+            profile is not None
+            and profile.delivery_latitude is not None
+            and profile.delivery_longitude is not None
+        )
         invocation_config: dict[str, Any] = {"configurable": {
             "mcp_url": settings.mcp_server_url,
             "authorization": authorization,
             "supported_cities": settings.supported_cities,
+            # Non-sensitive availability signal for model guidance. Coordinates
+            # stay in this server-owned config and are consumed only by the guard.
+            "saved_delivery_location_available": saved_delivery_location_available,
         }}
         if validated_city:
             invocation_config["configurable"]["trusted_profile_city"] = validated_city
@@ -255,12 +273,13 @@ async def chat(
             claim_acquired = True
         state["messages"] = [
             *state.get("messages", []),
-            HumanMessage(content=body.message, id=str(uuid4())),
+            HumanMessage(content=sanitize_conversation_message(body.message), id=str(uuid4())),
         ]
 
         # Build the graph before committing the execution boundary. If runtime
         # construction fails, no model or MCP execution was authorized and the
         # unstarted reservation can be cleaned up safely.
+        emit_chat_stage("before_graph")
         graph = create_agent_graph()
         # This commits the execution-start marker and server-owned fence in one
         # short transaction. Existing-session activation is bound to the exact
@@ -288,7 +307,9 @@ async def chat(
         # when graph execution raises or is cancelled.
         with bind_execution_grant(settings.mcp_server_url, execution_grant):
             graph_started = True
+            emit_chat_stage("graph_invocation")
             result = await graph.ainvoke(state, config=invocation_config)
+        emit_chat_stage("response_validation")
         messages = result.get("messages", [])
         input_messages = state["messages"]
         if (
@@ -308,6 +329,7 @@ async def chat(
         # Validate before any save. In particular, preview calls containing delivery
         # coordinates remain unpersistable, and a failed first turn creates no row.
         serialize_conversation_state(result, supported_cities=settings.supported_cities)
+        emit_chat_stage("persistence")
         if session_id is None:
             session = create_conversation_session(
                 db,
@@ -335,6 +357,7 @@ async def chat(
         # Session state and the completed response become durable in one commit.
         # A success is returned only after both have been committed.
         completed_snapshot = validate_completed_response(response.model_dump(mode="json"))
+        emit_chat_stage("finalization")
         completed = db.execute(
             update(ConversationTurn)
             .where(
@@ -373,6 +396,7 @@ async def chat(
                 turn_id=turn.id,
             )
         db.commit()
+        mark_finalization_committed()
         return response
     except (ConversationTurnAlreadyExists, ConversationTurnFingerprintConflict):
         db.rollback()
@@ -477,7 +501,8 @@ async def chat(
                 db.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT,
                             detail="Conversation session was updated; submit the turn again") from None
-    except Exception:
+    except Exception as exc:
+        log_chat_failure(exc)
         db.rollback()
         if turn is not None:
             try:
@@ -495,3 +520,5 @@ async def chat(
                 db.rollback()
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                             detail="Agent service is temporarily unavailable") from None
+    finally:
+        reset_chat_diagnostics(diagnostic_token)

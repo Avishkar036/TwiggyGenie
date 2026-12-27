@@ -27,6 +27,7 @@ from backend.app.services.conversation_sessions import (
     deserialize_conversation_state,
     load_conversation_session,
     save_conversation_state,
+    sanitize_conversation_message,
     serialize_conversation_state,
 )
 
@@ -360,6 +361,62 @@ def test_serialization_rejects_sensitive_messages_and_unauthorized_calls(message
     state = {**_state(), "messages": [message]}
     with pytest.raises(InvalidConversationState):
         serialize_conversation_state(state)
+
+
+def test_serialization_allows_generic_saved_delivery_location_reference_without_coordinates():
+    prompt = "Show my current cart and preview the order using my saved delivery location. Do not place the order."
+    encoded = serialize_conversation_state({**_state(), "messages": [HumanMessage(content=prompt)]})
+    assert encoded["messages"][0]["content"] == prompt
+
+
+@pytest.mark.parametrize("prompt", [
+    "Preview using 18.5204, 73.8567.",
+    "Preview with latitude 18.5204, longitude 73.8567.",
+    "Use lat: 18.5204; lng: 73.8567 for preview.",
+])
+def test_chat_input_coordinates_are_redacted_before_model_or_persistence(prompt):
+    with pytest.raises(InvalidConversationState):
+        serialize_conversation_state({**_state(), "messages": [HumanMessage(content=prompt)]})
+    sanitized = sanitize_conversation_message(prompt)
+    assert "18.5204" not in sanitized and "73.8567" not in sanitized
+    assert "[delivery coordinates omitted]" in sanitized
+    encoded = serialize_conversation_state({**_state(), "messages": [HumanMessage(content=sanitized)]})
+    assert "18.5204" not in str(encoded) and "73.8567" not in str(encoded)
+
+
+def test_non_coordinate_chat_input_is_preserved_by_location_sanitizer():
+    prompt = "Show my current cart and preview using my saved delivery location."
+    assert sanitize_conversation_message(prompt) == prompt
+
+
+def test_preview_confirmation_and_coordinate_fields_are_rejected_with_safe_reason_code():
+    result = {
+        "restaurant": {"id": "R001", "name": "Green Leaf", "city": "Pune", "cuisine": "Indian",
+                       "rating": "4.5", "price_band": 2, "is_open": True, "open_hours": "10-22"},
+        "items": [{"dish_id": "D0001", "dish_name": "Paneer Tikka", "quantity": 1,
+                   "unit_price": "210.00", "line_total": "210.00"}],
+        "subtotal": "210.00", "currency": "INR", "requires_explicit_confirmation": False,
+        "confirmation_id": "private-confirmation-value", "delivery_latitude": "18.5204",
+        "delivery_longitude": "73.8567",
+    }
+    state = {**_state(), "messages": [
+        AIMessage(content="", tool_calls=[{
+            "type": "tool_call", "id": "preview-sensitive", "name": "preview_order", "args": {},
+        }]),
+        ToolMessage(content=json.dumps(result), tool_call_id="preview-sensitive", name="preview_order"),
+    ]}
+    with pytest.raises(InvalidConversationState) as caught:
+        serialize_conversation_state(state)
+    assert caught.value.diagnostic_reason == "sensitive_field"
+    assert "private-confirmation-value" not in str(caught.value)
+
+
+def test_coordinate_text_rejection_has_coordinate_reason_code():
+    state = {**_state(), "messages": [AIMessage(content="Preview summary: 18.5204, 73.8567") ]}
+    with pytest.raises(InvalidConversationState) as caught:
+        serialize_conversation_state(state)
+    assert caught.value.diagnostic_reason == "coordinate_pattern"
+    assert "18.5204" not in str(caught.value) and "73.8567" not in str(caught.value)
 
 
 def test_serialization_rejects_unmatched_tool_calls_and_raw_internal_tool_payloads():
