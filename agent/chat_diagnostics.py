@@ -9,6 +9,17 @@ import re
 from uuid import uuid4
 
 _logger = logging.getLogger("agent.chat_diagnostics")
+_APPROVAL_GATE_REASONS = frozenset({
+    "approved",
+    "approval_phrase_not_matched",
+    "no_pending_confirmation",
+    "confirmation_missing",
+    "confirmation_owner_mismatch",
+    "confirmation_expired",
+    "confirmation_consumed",
+    "session_claim_conflict",
+    "session_version_conflict",
+})
 
 
 @dataclass(slots=True)
@@ -65,6 +76,20 @@ def mark_finalization_committed() -> None:
     emit_chat_stage("finalization_committed")
 
 
+def log_approval_gate(reason_code: str) -> None:
+    """Log only a fixed authorization-gate outcome, never request content or IDs."""
+    context = _CURRENT.get()
+    if context is None or reason_code not in _APPROVAL_GATE_REASONS:
+        return
+    _logger.info(
+        "agent_chat_diagnostic correlation_id=%s event=approval_gate reason_code=%s commerce_mutation_confirmed=%s finalization_committed=%s",
+        context.correlation_id,
+        reason_code,
+        str(context.commerce_mutation_confirmed).lower(),
+        str(context.finalization_committed).lower(),
+    )
+
+
 def _exception_category(exc: BaseException) -> str:
     if isinstance(getattr(exc, "diagnostic_reason", None), str):
         return "state_validation"
@@ -90,6 +115,17 @@ def log_chat_failure(exc: BaseException) -> None:
     if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", exception_class) is None:
         exception_class = "UnknownException"
     diagnostic_reason = getattr(exc, "diagnostic_reason", None)
+    provider_fields: tuple[int | None, str] | None = None
+    if _exception_category(exc) == "model_provider":
+        raw_status = getattr(exc, "status_code", None)
+        provider_status = raw_status if type(raw_status) is int and 400 <= raw_status <= 599 else None
+        raw_code = getattr(exc, "code", None)
+        provider_code = (
+            raw_code
+            if isinstance(raw_code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", raw_code)
+            else "unavailable"
+        )
+        provider_fields = (provider_status, provider_code)
     if isinstance(diagnostic_reason, str) and re.fullmatch(r"[a-z_]{1,48}", diagnostic_reason):
         # Only fixed diagnostic fields are emitted; rejected content is never logged.
         _logger.error(
@@ -99,6 +135,18 @@ def log_chat_failure(exc: BaseException) -> None:
             exception_class,
             _exception_category(exc),
             diagnostic_reason,
+            str(context.commerce_mutation_confirmed).lower(),
+            str(context.finalization_committed).lower(),
+        )
+        return
+    if provider_fields is not None:
+        _logger.error(
+            "agent_chat_diagnostic correlation_id=%s event=failure stage=%s exception_class=%s exception_category=model_provider provider_http_status=%s provider_error_code=%s commerce_mutation_confirmed=%s finalization_committed=%s",
+            context.correlation_id,
+            context.stage,
+            exception_class,
+            provider_fields[0] if provider_fields[0] is not None else "unavailable",
+            provider_fields[1],
             str(context.commerce_mutation_confirmed).lower(),
             str(context.finalization_committed).lower(),
         )

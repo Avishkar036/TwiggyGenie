@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 import json
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
@@ -370,3 +371,99 @@ def test_failed_chat_finalization_after_commerce_commit_is_recoverable_without_r
     assert [call[0] for call in commerce_calls].count("place_order") == 1
     with factory() as db:
         assert db.scalar(select(func.count()).select_from(Order)) == 1
+
+
+def test_exact_approval_after_phrase_free_assistant_reply_uses_pending_preview(
+    chat_commerce, monkeypatch
+):
+    client, factory, commerce_calls = chat_commerce
+    token = _identity(client)
+    model = _flow_model()
+    monkeypatch.setattr(agent_chat, "create_agent_graph", lambda: create_agent_graph(model=model))
+    session_id = _drive_to_preview(client, token, model, commerce_calls)
+
+    # A harmless response that omits the canonical preview wording must not
+    # invalidate the still-live, owner-scoped Commerce confirmation.
+    model.replies[:] = [AIMessage(content="I have not placed an order.")]
+    informational = _chat(client, token, "Please explain the preview again.", session_id=session_id)
+    assert informational.status_code == 200, informational.text
+    assert "I have not placed an order." in informational.json()["assistant_message"]
+    assert [call[0] for call in commerce_calls].count("place_order") == 0
+    model_calls_before_approval = len(model.prompts)
+
+    approval = _chat(client, token, ORDER_APPROVAL_PHRASE, session_id=session_id)
+    assert approval.status_code == 200, approval.text
+    assert "Order placed successfully." in approval.json()["assistant_message"]
+    assert len(model.prompts) == model_calls_before_approval
+    assert [call[0] for call in commerce_calls].count("place_order") == 1
+    with factory() as db:
+        assert db.scalar(select(func.count()).select_from(Order)) == 1
+
+
+def test_expired_confirmation_returns_deterministic_no_placement_without_model_call(
+    chat_commerce, monkeypatch, caplog
+):
+    caplog.set_level("INFO", logger="agent.chat_diagnostics")
+    client, factory, commerce_calls = chat_commerce
+    token = _identity(client)
+    model = _flow_model()
+    monkeypatch.setattr(agent_chat, "create_agent_graph", lambda: create_agent_graph(model=model))
+    session_id = _drive_to_preview(client, token, model, commerce_calls)
+
+    with factory.begin() as db:
+        session = db.get(ConversationSession, UUID(session_id))
+        confirmation = db.get(OrderConfirmation, session.pending_order_confirmation_id)
+        confirmation.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    model.replies.clear()
+    model_calls_before_approval = len(model.prompts)
+    approval_key = str(uuid4())
+
+    expired = _chat(
+        client, token, ORDER_APPROVAL_PHRASE,
+        session_id=session_id, idempotency_key=approval_key,
+    )
+    assert expired.status_code == 200, expired.text
+    assert "preview has expired" in expired.json()["assistant_message"]
+    assert "I did not place an order" in expired.json()["assistant_message"]
+    assert "event=approval_gate reason_code=confirmation_expired" in caplog.text
+    assert str(confirmation.id) not in caplog.text
+    assert len(model.prompts) == model_calls_before_approval
+    assert [call[0] for call in commerce_calls].count("place_order") == 0
+    with factory() as db:
+        assert db.scalar(select(func.count()).select_from(Order)) == 0
+        saved_confirmation = db.get(OrderConfirmation, confirmation.id)
+        assert saved_confirmation is not None and saved_confirmation.consumed_at is None
+        saved_session = db.get(ConversationSession, UUID(session_id))
+        assert saved_session is not None
+        assert saved_session.pending_order_confirmation_id == confirmation.id
+        turn = db.scalar(select(ConversationTurn).where(
+            ConversationTurn.idempotency_key == approval_key
+        ))
+        assert turn is not None and turn.status == "COMPLETED"
+        fence = db.scalar(select(ConversationExecutionFence).where(
+            ConversationExecutionFence.turn_id == turn.id
+        ))
+        assert fence is not None and fence.state == "FINISHED"
+        assert db.get(ConversationSessionTurnClaim, UUID(session_id)) is None
+
+
+def test_exact_approval_without_pending_confirmation_does_not_call_model_or_place(
+    chat_commerce, monkeypatch
+):
+    client, factory, commerce_calls = chat_commerce
+    token = _identity(client)
+    model = _flow_model()
+    monkeypatch.setattr(agent_chat, "create_agent_graph", lambda: create_agent_graph(model=model))
+    session_id = _drive_to_preview(client, token, model, commerce_calls)
+    with factory.begin() as db:
+        db.get(ConversationSession, UUID(session_id)).pending_order_confirmation_id = None
+    model.replies.clear()
+    model_calls_before_approval = len(model.prompts)
+
+    missing = _chat(client, token, ORDER_APPROVAL_PHRASE, session_id=session_id)
+    assert missing.status_code == 200, missing.text
+    assert "no current order preview" in missing.json()["assistant_message"]
+    assert len(model.prompts) == model_calls_before_approval
+    assert [call[0] for call in commerce_calls].count("place_order") == 0
+    with factory() as db:
+        assert db.scalar(select(func.count()).select_from(Order)) == 0

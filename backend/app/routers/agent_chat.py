@@ -50,7 +50,11 @@ from backend.app.services.conversation_turns import (
     validate_completed_response,
 )
 from backend.app.services.execution_grants import issue_execution_grant
-from agent.order_action_policy import HIGH_VALUE_ACK_PHRASE, ORDER_APPROVAL_PHRASE, explicitly_acknowledges_high_value, explicitly_approves_order
+from agent.order_action_policy import (
+    HIGH_VALUE_ACK_PHRASE,
+    explicitly_acknowledges_high_value,
+    explicitly_approves_order,
+)
 
 class SanitizedChatRoute(APIRoute):
     """Hide rejected input values for requests handled by the chat router only."""
@@ -121,10 +125,14 @@ def _last_assistant_prompt_matches(state: dict[str, Any], phrase: str) -> bool:
     return isinstance(content, str) and phrase in content
 
 
-def _usable_session_confirmation(db: Session, *, session_id: UUID, user_id: UUID) -> UUID | None:
-    """Return only this owner's current private preview ID, including placed retries."""
+def _session_confirmation_state(
+    db: Session, *, session_id: UUID | None, user_id: UUID
+) -> tuple[UUID | None, str]:
+    """Return the private current preview and a content-free state reason."""
     from backend.app.models import ConversationSession
 
+    if session_id is None:
+        return None, "no_pending_confirmation"
     session = db.scalar(
         select(ConversationSession).where(
             ConversationSession.id == session_id,
@@ -133,26 +141,29 @@ def _usable_session_confirmation(db: Session, *, session_id: UUID, user_id: UUID
     )
     confirmation_id = session.pending_order_confirmation_id if session is not None else None
     if confirmation_id is None:
-        return None
+        return None, "no_pending_confirmation"
     confirmation = db.scalar(
         select(OrderConfirmation).where(
             OrderConfirmation.id == confirmation_id,
-            OrderConfirmation.user_id == user_id,
         )
     )
     if confirmation is None:
-        return None
+        return None, "confirmation_missing"
+    if confirmation.user_id != user_id:
+        return None, "confirmation_owner_mismatch"
     placed = db.scalar(
         select(Order.id).where(Order.confirmation_id == confirmation_id, Order.user_id == user_id)
     )
     if placed is not None:
-        return confirmation_id
+        return confirmation_id, "already_placed"
     if confirmation.consumed_at is not None:
-        return None
+        return None, "confirmation_consumed"
     expiry = confirmation.expires_at
     if expiry.tzinfo is None:
         expiry = expiry.replace(tzinfo=UTC)
-    return confirmation_id if expiry > datetime.now(UTC) else None
+    if expiry <= datetime.now(UTC):
+        return None, "confirmation_expired"
+    return confirmation_id, "confirmation_available"
 
 
 class AgentChatRequest(BaseModel):
@@ -198,6 +209,7 @@ async def chat(
     turn = None
     graph_started = False
     fence_activation_attempted = False
+    order_approval_attempted = False
     execution_identity: ConversationExecutionIdentity | None = None
     claim_acquired = False
     reserved_turn_id: UUID | None = None
@@ -206,6 +218,7 @@ async def chat(
         ChatDiagnosticContext,
         bind_chat_diagnostics,
         emit_chat_stage,
+        log_approval_gate,
         log_chat_failure,
         mark_finalization_committed,
         reset_chat_diagnostics,
@@ -294,7 +307,6 @@ async def chat(
             state: dict[str, Any] = {"messages": []}
             session_id = None
             expected_version = None
-            pending_confirmation_id = None
             pending_high_value_ack = False
         else:
             session = load_conversation_session(
@@ -309,16 +321,25 @@ async def chat(
             )
             session_id = session.id
             expected_version = session.version
-            pending_confirmation_id = _usable_session_confirmation(
-                db, session_id=session.id, user_id=current_user.id
-            )
             pending_high_value_ack = session.pending_order_high_value_ack is True
 
+        pending_confirmation_id, confirmation_state = _session_confirmation_state(
+            db, session_id=session_id, user_id=current_user.id
+        )
+        approval_phrase_matched = explicitly_approves_order(body.message)
         order_approval = (
             pending_confirmation_id is not None
-            and _last_assistant_prompt_matches(state, ORDER_APPROVAL_PHRASE)
-            and explicitly_approves_order(body.message)
+            and approval_phrase_matched
         )
+        order_approval_attempted = approval_phrase_matched
+        if approval_phrase_matched:
+            log_approval_gate("approved" if order_approval else confirmation_state)
+        elif confirmation_state in {"confirmation_available", "already_placed"}:
+            log_approval_gate("approval_phrase_not_matched")
+
+        if approval_phrase_matched and not order_approval:
+            invocation_config["configurable"]["trusted_order_approval_rejection_reason"] = confirmation_state
+
         high_value_ack = (
             pending_high_value_ack
             and _last_assistant_prompt_matches(state, HIGH_VALUE_ACK_PHRASE)
@@ -559,6 +580,8 @@ async def chat(
             detail="Conversation turn is no longer available",
         ) from None
     except ConversationSessionTurnClaimConflict:
+        if order_approval_attempted:
+            log_approval_gate("session_claim_conflict")
         # A competing turn owns this session. The failed claim helper rolled back
         # its transaction; remove only this request's unstarted reservation. The
         # FK cascade can remove only a claim referencing this exact turn, never the
@@ -612,6 +635,10 @@ async def chat(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail="Conversation session was not found") from None
     except ConversationSessionVersionConflict:
+        if order_approval_attempted:
+            log_approval_gate(
+                "session_version_conflict" if graph_started else "session_claim_conflict"
+            )
         db.rollback()
         if turn is not None and (graph_started or fence_activation_attempted):
             try:

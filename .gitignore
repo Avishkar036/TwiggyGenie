@@ -27,3 +27,17 @@ Desktop.ini
 *.db
 *.sqlite
 *.sqlite3
+# Local credential/key files and database snapshots
+*.pem
+*.key
+*.p12
+*.pfx
+.pgpass
+pgpass.conf
+*.bak
+*.backup
+*.dump
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm

@@ -336,6 +336,42 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
             emit_chat_stage("model_continuation")
         model_call_count += 1
         latest_message = state.get("messages", [])[-1] if state.get("messages") else None
+        configurable = config.get("configurable", {})
+        configurable = configurable if isinstance(configurable, dict) else {}
+        approval_rejection = configurable.get("trusted_order_approval_rejection_reason")
+        if getattr(latest_message, "type", None) == "human" and approval_rejection in {
+            "no_pending_confirmation",
+            "confirmation_missing",
+            "confirmation_owner_mismatch",
+            "confirmation_expired",
+            "confirmation_consumed",
+        }:
+            if approval_rejection == "confirmation_expired":
+                response = (
+                    "That order preview has expired, so I did not place an order. "
+                    "Please request a fresh preview before confirming."
+                )
+            elif approval_rejection == "confirmation_consumed":
+                response = (
+                    "That preview is no longer available. I did not place another order. "
+                    "Check the authenticated placement status for the earlier result."
+                )
+            elif approval_rejection == "confirmation_owner_mismatch":
+                response = (
+                    "That preview is unavailable for this account. No order was placed. "
+                    "Request a preview in your own conversation."
+                )
+            else:
+                response = (
+                    "There is no current order preview linked to this conversation. "
+                    "No order was placed. Request a fresh preview before confirming."
+                )
+            return {
+                "messages": [AIMessage(content=response)],
+                "missing_required_information": [],
+                "pending_clarification_question": None,
+                "conversation_stage": "responding",
+            }
         if getattr(latest_message, "type", None) == "tool":
             latest_tool = getattr(latest_message, "name", None)
             payload = _tool_result_payload(latest_message)
@@ -380,8 +416,6 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
                         "pending_clarification_question": None,
                         "conversation_stage": "responding",
                     }
-        configurable = config.get("configurable", {})
-        configurable = configurable if isinstance(configurable, dict) else {}
         if configurable.get("trusted_high_value_preview_acknowledged") is True:
             return {
                 "messages": [AIMessage(content="", tool_calls=[{
