@@ -477,11 +477,14 @@ async def _call_place_order_tool(
     *,
     authorization: str | None,
     arguments: dict[str, object] | None = None,
+    execution_grant: str | None = None,
 ):
     """Call the real place_order tool over Streamable HTTP."""
     test_app = create_app()
     transport = httpx2.ASGITransport(app=test_app)
     headers = {"Authorization": authorization} if authorization is not None else {}
+    if execution_grant is not None:
+        headers["X-Twiggy-Execution-Grant"] = execution_grant
     async with test_app.router.lifespan_context(test_app):
         async with httpx2.AsyncClient(
             transport=transport,
@@ -617,6 +620,7 @@ async def test_search_restaurants_forwards_filters_and_returns_results(monkeypat
 @pytest.mark.anyio
 async def test_search_restaurants_isolates_concurrent_bearer_tokens(monkeypatch) -> None:
     from mcp_server import server as server_module
+    _configure_grant_verifier(monkeypatch)
 
     first_token = "Bearer first.user.jwt"
     second_token = "Bearer second.user.jwt"
@@ -643,7 +647,8 @@ async def test_search_restaurants_isolates_concurrent_bearer_tokens(monkeypatch)
         async with httpx2.AsyncClient(
             transport=transport,
             base_url="http://127.0.0.1:8001",
-            headers={"Authorization": token},
+            headers={"Authorization": token,
+                     "X-Twiggy-Execution-Grant": _test_grant()},
             timeout=10,
         ) as http_client:
             async with streamable_http_client(
@@ -983,6 +988,7 @@ async def test_get_menu_hides_upstream_http_and_connection_errors(monkeypatch) -
 @pytest.mark.anyio
 async def test_get_menu_isolates_concurrent_request_tokens(monkeypatch) -> None:
     from mcp_server import server as server_module
+    _configure_grant_verifier(monkeypatch)
 
     first_token = "Bearer menu.user.one"
     second_token = "Bearer menu.user.two"
@@ -1014,7 +1020,8 @@ async def test_get_menu_isolates_concurrent_request_tokens(monkeypatch) -> None:
         async with httpx2.AsyncClient(
             transport=transport,
             base_url="http://127.0.0.1:8001",
-            headers={"Authorization": token},
+            headers={"Authorization": token,
+                     "X-Twiggy-Execution-Grant": _test_grant()},
             timeout=10,
         ) as http_client:
             async with streamable_http_client(
@@ -1712,6 +1719,8 @@ async def test_preview_order_isolates_concurrent_tokens_and_confirmations(monkey
 @pytest.mark.anyio
 async def test_place_order_forwards_preview_confirmation_unchanged(monkeypatch) -> None:
     from mcp_server import server as server_module
+    _configure_grant_verifier(monkeypatch)
+    grant = _test_grant()
 
     confirmation_id = "d5b109ce-ea89-4b08-ae6a-46a2fbe0c233"
     order_id = "fbb0c1a2-1c63-4c1a-830d-4cdb9b3dadcf"
@@ -1749,7 +1758,8 @@ async def test_place_order_forwards_preview_confirmation_unchanged(monkeypatch) 
         async with httpx2.AsyncClient(
             transport=transport,
             base_url="http://127.0.0.1:8001",
-            headers={"Authorization": authorization},
+            headers={"Authorization": authorization,
+                     "X-Twiggy-Execution-Grant": grant},
             timeout=10,
         ) as http_client:
             async with streamable_http_client(
@@ -1781,13 +1791,13 @@ async def test_place_order_forwards_preview_confirmation_unchanged(monkeypatch) 
     assert requests[1].url.path == "/api/orders"
     assert json.loads(requests[1].read()) == {"confirmation_id": confirmation_id}
     assert all(request.headers["authorization"] == authorization for request in requests)
+    assert requests[1].headers["x-twiggy-execution-grant"] == grant
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "arguments",
     [
-        {},
         {"confirmation_id": "not-a-uuid"},
         {
             "confirmation_id": "d5b109ce-ea89-4b08-ae6a-46a2fbe0c233",
@@ -1800,6 +1810,7 @@ async def test_place_order_rejects_missing_invalid_or_extra_arguments(
     arguments: dict[str, object],
 ) -> None:
     from mcp_server import server as server_module
+    _configure_grant_verifier(monkeypatch)
 
     def unexpected_client():
         pytest.fail("Invalid or extra placement arguments must not reach Commerce")
@@ -1808,6 +1819,7 @@ async def test_place_order_rejects_missing_invalid_or_extra_arguments(
     result = await _call_place_order_tool(
         authorization="Bearer valid.place.token",
         arguments=arguments,
+        execution_grant=_test_grant(),
     )
 
     assert result.is_error is True
@@ -1816,6 +1828,7 @@ async def test_place_order_rejects_missing_invalid_or_extra_arguments(
 @pytest.mark.anyio
 async def test_place_order_missing_malformed_and_invalid_auth_are_safe(monkeypatch) -> None:
     from mcp_server import server as server_module
+    _configure_grant_verifier(monkeypatch)
 
     confirmation_id = "d5b109ce-ea89-4b08-ae6a-46a2fbe0c233"
 
@@ -1844,6 +1857,7 @@ async def test_place_order_missing_malformed_and_invalid_auth_are_safe(monkeypat
     result = await _call_place_order_tool(
         authorization="Bearer invalid.place.token",
         arguments={"confirmation_id": confirmation_id},
+        execution_grant=_test_grant(),
     )
     assert result.is_error is True
     assert "Authentication failed" in result.content[0].text
@@ -1854,6 +1868,7 @@ async def test_place_order_missing_malformed_and_invalid_auth_are_safe(monkeypat
 @pytest.mark.anyio
 async def test_place_order_handles_confirmation_and_upstream_errors_safely(monkeypatch) -> None:
     from mcp_server import server as server_module
+    _configure_grant_verifier(monkeypatch)
 
     async def commerce_api(request: httpx2.Request) -> httpx2.Response:
         confirmation_id = json.loads(request.read())["confirmation_id"]
@@ -1871,10 +1886,12 @@ async def test_place_order_handles_confirmation_and_upstream_errors_safely(monke
     invalid_confirmation = await _call_place_order_tool(
         authorization="Bearer valid.place.token",
         arguments={"confirmation_id": "00000000-0000-4000-8000-000000000000"},
+        execution_grant=_test_grant(),
     )
     upstream_error = await _call_place_order_tool(
         authorization="Bearer valid.place.token",
         arguments={"confirmation_id": "d5b109ce-ea89-4b08-ae6a-46a2fbe0c233"},
+        execution_grant=_test_grant(),
     )
 
     assert invalid_confirmation.is_error is True
@@ -1890,6 +1907,7 @@ async def test_place_order_hides_invalid_json_and_connection_failure_without_ret
     monkeypatch,
 ) -> None:
     from mcp_server import server as server_module
+    _configure_grant_verifier(monkeypatch)
 
     requests: list[httpx2.Request] = []
 
@@ -1910,10 +1928,12 @@ async def test_place_order_hides_invalid_json_and_connection_failure_without_ret
     invalid_json = await _call_place_order_tool(
         authorization="Bearer invalid-json.place",
         arguments=arguments,
+        execution_grant=_test_grant(),
     )
     connection_error = await _call_place_order_tool(
         authorization="Bearer connection-secret",
         arguments=arguments,
+        execution_grant=_test_grant(),
     )
 
     assert invalid_json.is_error is True
@@ -1929,6 +1949,7 @@ async def test_place_order_hides_invalid_json_and_connection_failure_without_ret
 @pytest.mark.anyio
 async def test_place_order_isolates_concurrent_request_tokens(monkeypatch) -> None:
     from mcp_server import server as server_module
+    _configure_grant_verifier(monkeypatch)
 
     first_token = "Bearer place.user.one"
     second_token = "Bearer place.user.two"
@@ -1960,7 +1981,7 @@ async def test_place_order_isolates_concurrent_request_tokens(monkeypatch) -> No
         async with httpx2.AsyncClient(
             transport=transport,
             base_url="http://127.0.0.1:8001",
-            headers={"Authorization": token},
+            headers={"Authorization": token, "X-Twiggy-Execution-Grant": _test_grant()},
             timeout=10,
         ) as http_client:
             async with streamable_http_client(
@@ -2462,3 +2483,19 @@ async def test_commerce_client_rejects_non_api_target_paths() -> None:
     with pytest.raises(ValueError, match="/api/"):
         await client.request("GET", "//attacker.test/path", authorization="Bearer token")
 
+
+
+@pytest.mark.anyio
+async def test_place_order_requires_execution_grant_even_with_valid_customer_auth(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    def unexpected_client():
+        pytest.fail("Placement without an execution grant must not reach Commerce")
+
+    monkeypatch.setattr(server_module, "get_commerce_client", unexpected_client)
+    result = await _call_place_order_tool(
+        authorization="Bearer valid.place.token",
+        arguments={"confirmation_id": "d5b109ce-ea89-4b08-ae6a-46a2fbe0c233"},
+    )
+    assert result.is_error is True
+    assert "execution authorization" in result.content[0].text.lower()

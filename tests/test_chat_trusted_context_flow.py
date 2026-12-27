@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 import logging
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
 
@@ -19,11 +20,17 @@ from backend.app.database import create_database_engine, create_session_factory,
 from backend.app.main import app
 from backend.app.models import (
     Base,
+    Cart,
+    CartItem,
     ConversationExecutionFence,
     ConversationSession,
     ConversationTurn,
     ConversationSessionTurnClaim,
     DietaryProfile,
+    Dish,
+    OrderConfirmation,
+    Restaurant,
+    User,
 )
 from backend.app.routers import agent_chat
 from backend.app.auth import get_auth_settings
@@ -78,6 +85,7 @@ def test_authenticated_chat_menu_add_and_preview_use_server_trusted_context(tmp_
     app.dependency_overrides[get_auth_settings] = lambda: SETTINGS
     calls = []
     cart_snapshots = []
+    authenticated_user_id = []
     restaurant = {
         "id": "R901", "name": "Fictional Sprout Kitchen", "city": "Pune", "cuisine": "Indian",
         "description": "Synthetic test restaurant", "lat": "18.52", "lng": "73.85",
@@ -109,13 +117,57 @@ def test_authenticated_chat_menu_add_and_preview_use_server_trusted_context(tmp_
         elif name == "preview_order":
             assert args["delivery_latitude"] == "18.520400"
             assert args["delivery_longitude"] == "73.856700"
+            # The route intentionally accepts a preview ID only when Commerce has
+            # persisted an owner-scoped, unexpired confirmation. Keep that
+            # authority boundary real in this scripted-MCP test as well.
+            confirmation_id = uuid4()
+            cart_id = uuid4()
+            with factory.begin() as db:
+                db.add_all([
+                    Restaurant(
+                        id="R901", name="Fictional Sprout Kitchen", city="Pune", cuisine="Indian",
+                        description="Synthetic test restaurant", lat="18.52", lng="73.85",
+                        rating=Decimal("4.5"), open_hours="10-22", is_open=True, price_band=2,
+                    ),
+                    Dish(
+                        id="D9002", restaurant_id="R901", name="Fictional Garden Rice Bowl",
+                        veg_type="veg", jain_friendly=True, spice_level=0, allergens=[],
+                        price=Decimal("165.00"), prep_minutes=15, rating=Decimal("4.5"),
+                    ),
+                ])
+                db.flush()
+                cart_row = Cart(
+                    id=cart_id,
+                    user_id=authenticated_user_id[0],
+                    restaurant_id="R901",
+                    status="active",
+                    version=2,
+                )
+                db.add(cart_row)
+                db.flush()
+                db.add(CartItem(
+                    cart_id=cart_id,
+                    dish_id="D9002",
+                    quantity=2,
+                    unit_price=Decimal("165.00"),
+                ))
+                db.add(OrderConfirmation(
+                    id=confirmation_id,
+                    user_id=authenticated_user_id[0],
+                    cart_id=cart_id,
+                    cart_version_snapshot=2,
+                    cart_snapshot={"test": "verified-preview"},
+                    cart_snapshot_hash="a" * 64,
+                    expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                ))
             payload = {
                 "restaurant": restaurant,
                 "items": [{"dish_id": "D9002", "dish_name": "Fictional Garden Rice Bowl", "quantity": 2,
                            "unit_price": "165.00", "line_total": "330.00"}],
                 "subtotal": "330.00", "currency": "INR", "requires_explicit_confirmation": False,
                 "delivery_latitude": args["delivery_latitude"], "delivery_longitude": args["delivery_longitude"],
-                "confirmation_id": str(uuid4()), "confirmation_expires_at": "2026-12-26T10:05:00+00:00",
+                "confirmation_id": str(confirmation_id),
+                "confirmation_expires_at": (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
             }
         else:
             raise AssertionError(f"unexpected tool {name}")
@@ -152,6 +204,7 @@ def test_authenticated_chat_menu_add_and_preview_use_server_trusted_context(tmp_
             assert identity_response.status_code == 200
             token = identity_response.json()["access_token"]
             with factory() as db:
+                authenticated_user_id.append(db.scalar(select(User.id)))
                 profile = db.scalar(select(DietaryProfile))
                 assert profile is not None and profile.delivery_latitude == Decimal("18.5204")
                 assert profile.delivery_longitude == Decimal("73.8567")
@@ -173,8 +226,9 @@ def test_authenticated_chat_menu_add_and_preview_use_server_trusted_context(tmp_
             }, headers={**headers, "Idempotency-Key": str(uuid4())})
             assert third.status_code == 200, third.text
             assert third.json()["assistant_message"] == (
-                "The preview confirms two Fictional Garden Rice Bowls at \u20b9165 each, "
-                "for a \u20b9330 subtotal. It provides no delivery fee or ETA, and no order was placed."
+                "Preview for Fictional Sprout Kitchen: 2 \u00d7 Fictional Garden Rice Bowl at \u20b9165.00 each. "
+                "Subtotal: \u20b9330.00 INR. This is only a preview; no order has been placed. "
+                "To place this exact order, reply: \u2018Yes, confirm and place this order.\u2019"
             )
 
         assert [item[1] for item in calls] == [

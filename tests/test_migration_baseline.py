@@ -95,6 +95,7 @@ def test_empty_sqlite_database_upgrades_to_head_with_historical_schema(
         assert {column["name"] for column in inspector.get_columns("orders")} == {
             "id", "user_id", "restaurant_id", "status", "delivery_address_snapshot",
             "subtotal", "delivery_fee", "tax", "total", "currency", "created_at", "updated_at",
+            "confirmation_id",
         }
         order_status = next(
             column for column in inspector.get_columns("orders") if column["name"] == "status"
@@ -136,6 +137,18 @@ def test_empty_sqlite_database_upgrades_to_head_with_historical_schema(
         assert "uq_cart_items_cart_id_dish_id" in {
             item["name"] for item in inspector.get_unique_constraints("cart_items")
         }
+        assert "uq_orders_confirmation_id" in {
+            item["name"] for item in inspector.get_unique_constraints("orders")
+        }
+        assert "uq_conversation_sessions_pending_order_confirmation_id" in {
+            item["name"] for item in inspector.get_unique_constraints("conversation_sessions")
+        }
+        assert {item["name"] for item in inspector.get_foreign_keys("orders")} >= {
+            "fk_orders_confirmation_id_order_confirmations"
+        }
+        assert {item["name"] for item in inspector.get_foreign_keys("conversation_sessions")} >= {
+            "fk_conversation_sessions_pending_order_confirmation"
+        }
 
         fks = {
             table: {item["name"]: item for item in inspector.get_foreign_keys(table)}
@@ -149,7 +162,7 @@ def test_empty_sqlite_database_upgrades_to_head_with_historical_schema(
         assert fks["order_confirmations"]["fk_order_confirmations_cart_user"]["constrained_columns"] == ["cart_id", "user_id"]
 
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261226_09"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261226_10"
             assert connection.execute(text("PRAGMA integrity_check")).scalar_one() == "ok"
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
             triggers = set(connection.execute(text(
@@ -167,7 +180,7 @@ def test_empty_sqlite_database_upgrades_to_head_with_historical_schema(
             }
         command.upgrade(config, "head")
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261226_09"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261226_10"
             assert {
                 table: connection.execute(text(f'SELECT count(*) FROM "{table}"')).scalar_one()
                 for table in names
@@ -377,7 +390,7 @@ def test_existing_revision_08_database_is_not_rebaselined(tmp_path, monkeypatch)
             }
             assert after["users"] == before["users"]
             assert after["restaurants"] == before["restaurants"]
-            assert after["version"] == "20261226_09"
+            assert after["version"] == "20261226_10"
             assert connection.execute(text("PRAGMA integrity_check")).scalar_one() == "ok"
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
     finally:
@@ -394,7 +407,7 @@ def test_empty_baseline_can_downgrade_and_reupgrade(tmp_path, monkeypatch) -> No
         assert not (set(inspect(engine).get_table_names()) & FOUNDATIONAL_TABLES)
         command.upgrade(config, "head")
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261226_09"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261226_10"
             assert connection.execute(text("PRAGMA integrity_check")).scalar_one() == "ok"
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
     finally:
@@ -468,8 +481,94 @@ def test_profile_delivery_location_upgrade_preserves_revision_08_profiles(tmp_pa
             assert tuple(after[:5]) == tuple(before)
             assert after.delivery_latitude is None and after.delivery_longitude is None
             assert connection.execute(text("SELECT count(*) FROM users WHERE id = :id"), {"id": user_id}).scalar_one() == 1
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261226_09"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261226_10"
             assert connection.execute(text("PRAGMA integrity_check")).scalar_one() == "ok"
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
+    finally:
+        engine.dispose()
+
+
+def test_revision_08_upgrade_preserves_profiles_and_adds_chat_placement_links(tmp_path, monkeypatch) -> None:
+    database_path = (tmp_path / "revision-08-placement-upgrade.sqlite").resolve()
+    config, database_url = _alembic_config(database_path, monkeypatch)
+    engine = create_database_engine(database_url)
+    user_id = str(uuid4())
+    try:
+        command.upgrade(config, "20261225_08")
+        with engine.begin() as connection:
+            connection.execute(text("INSERT INTO users (id) VALUES (:id)"), {"id": user_id})
+            connection.execute(text(
+                "INSERT INTO dietary_profiles (user_id, diet, allergens, city, budget) "
+                "VALUES (:id, 'veg', :allergens, 'Pune', 650.00)"
+            ), {"id": user_id, "allergens": '["sesame"]'})
+        with engine.connect() as connection:
+            profile_before = connection.execute(text(
+                "SELECT user_id, diet, allergens, city, budget FROM dietary_profiles WHERE user_id=:id"
+            ), {"id": user_id}).one()
+
+        command.upgrade(config, "head")
+        inspector = inspect(engine)
+        session_columns = {item["name"]: item for item in inspector.get_columns("conversation_sessions")}
+        order_columns = {item["name"]: item for item in inspector.get_columns("orders")}
+        assert session_columns["pending_order_confirmation_id"]["nullable"] is True
+        assert session_columns["pending_order_high_value_ack"]["nullable"] is False
+        assert session_columns["pending_order_high_value_ack"]["default"] in {"false", "(false)", "0"}
+        assert order_columns["confirmation_id"]["nullable"] is True
+        with engine.connect() as connection:
+            profile_after = connection.execute(text(
+                "SELECT user_id, diet, allergens, city, budget, delivery_latitude, delivery_longitude "
+                "FROM dietary_profiles WHERE user_id=:id"
+            ), {"id": user_id}).one()
+            assert tuple(profile_after[:5]) == tuple(profile_before)
+            assert profile_after.delivery_latitude is None
+            assert profile_after.delivery_longitude is None
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "20261226_10"
+            assert connection.scalar(text("PRAGMA integrity_check")) == "ok"
+            assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
+    finally:
+        engine.dispose()
+
+
+def test_revision_10_downgrade_refuses_to_drop_live_recovery_links(tmp_path, monkeypatch) -> None:
+    database_path = (tmp_path / "placement-downgrade-guard.sqlite").resolve()
+    config, database_url = _alembic_config(database_path, monkeypatch)
+    engine = create_database_engine(database_url)
+    user_id, confirmation_id, session_id = uuid4(), uuid4(), uuid4()
+    try:
+        command.upgrade(config, "head")
+        with engine.begin() as connection:
+            connection.execute(text("INSERT INTO users (id) VALUES (:id)"), {"id": user_id.hex})
+            connection.execute(text(
+                "INSERT INTO restaurants "
+                "(id, name, city, cuisine, description, lat, lng, rating, open_hours, is_open, price_band) "
+                "VALUES ('R001', 'Test Kitchen', 'Pune', 'Indian', 'Test', 18.5, 73.8, 4.0, '10-22', true, 2)"
+            ))
+            cart_id = uuid4().hex
+            connection.execute(text(
+                "INSERT INTO carts (id, user_id, restaurant_id) VALUES (:id, :user_id, 'R001')"
+            ), {"id": cart_id, "user_id": user_id.hex})
+            connection.execute(text(
+                "INSERT INTO order_confirmations "
+                "(id, user_id, cart_id, cart_version_snapshot, cart_snapshot, cart_snapshot_hash, expires_at) "
+                "VALUES (:id, :user_id, :cart_id, 1, '{}', :snapshot_hash, CURRENT_TIMESTAMP)"
+            ), {
+                "id": confirmation_id.hex,
+                "user_id": user_id.hex,
+                "cart_id": cart_id,
+                "snapshot_hash": "a" * 64,
+            })
+            connection.execute(text(
+                "INSERT INTO conversation_sessions (id, user_id, conversation_state, pending_order_confirmation_id) "
+                "VALUES (:id, :user_id, '{}', :confirmation_id)"
+            ), {"id": session_id.hex, "user_id": user_id.hex, "confirmation_id": confirmation_id.hex})
+        with pytest.raises(RuntimeError, match="recovery links are in use"):
+            command.downgrade(config, "20261226_09")
+        with engine.connect() as connection:
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "20261226_10"
+            assert "pending_order_confirmation_id" in {
+                item["name"] for item in inspect(engine).get_columns("conversation_sessions")
+            }
+            assert connection.scalar(text("SELECT count(*) FROM conversation_sessions WHERE id=:id"),
+                                     {"id": session_id.hex}) == 1
     finally:
         engine.dispose()

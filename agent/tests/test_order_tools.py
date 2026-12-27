@@ -225,12 +225,13 @@ def _placed_response(**overrides):
     } | overrides
 
 
-def test_place_order_schema_contains_only_confirmation_id():
+def test_place_order_schema_has_no_model_controlled_arguments():
     from agent.tools.orders import place_order
 
     schema = place_order.tool_call_schema.model_json_schema()
     assert place_order.name == "place_order"
-    assert set(schema["properties"]) == {"confirmation_id"}
+    assert schema.get("properties", {}) == {}
+    assert not schema.get("properties")
 
 
 @pytest.mark.anyio
@@ -246,11 +247,13 @@ async def test_place_order_validates_and_forwards_confirmation_string_unchanged(
         return _result(_placed_response())
 
     monkeypatch.setattr(module, "call_mcp_tool", fake_call)
-    output = await place_order.ainvoke({"confirmation_id": confirmation_id}, config=_config("Bearer placement-token"))
-    assert received == [("http://localhost:8001/mcp", "Bearer placement-token", "place_order", {"confirmation_id": confirmation_id})]
-    assert output["id"]
-    assert "user_id" not in output and "id" not in output["items"][0]
-    assert output["items"][0]["unit_price"] == Decimal("10")
+    output = await place_order.ainvoke({}, config=_config(
+        "Bearer placement-token",
+        trusted_order_confirmation_id=confirmation_id,
+        trusted_order_placement_approved=True,
+    ))
+    assert received == [("http://localhost:8001/mcp", "Bearer placement-token", "place_order", {"confirmation_id": str(UUID(confirmation_id))})]
+    assert output == {"status": "PLACED", "total": "20", "currency": "INR"}
 
 
 @pytest.mark.anyio
@@ -266,7 +269,7 @@ async def test_place_order_invalid_uuid_never_calls_mcp(monkeypatch):
 
     monkeypatch.setattr(module, "call_mcp_tool", fake_call)
     with pytest.raises(Exception):
-        await place_order.ainvoke({"confirmation_id": "not-a-uuid"}, config=_config())
+        await place_order.ainvoke({}, config=_config(trusted_order_placement_approved=True, trusted_order_confirmation_id="not-a-uuid"))
     assert not called
 
 
@@ -280,7 +283,7 @@ async def test_place_order_malformed_response_and_transport_failure_are_safe(mon
 
     monkeypatch.setattr(module, "call_mcp_tool", malformed)
     with pytest.raises(PlaceOrderError) as error:
-        await place_order.ainvoke({"confirmation_id": str(uuid4())}, config=_config())
+        await place_order.ainvoke({}, config=_config(trusted_order_placement_approved=True, trusted_order_confirmation_id=str(uuid4())))
     assert str(error.value) == "Order placement response is invalid."
     assert "private" not in str(error.value)
 
@@ -293,7 +296,7 @@ async def test_place_order_malformed_response_and_transport_failure_are_safe(mon
 
     monkeypatch.setattr(module, "call_mcp_tool", uncertain)
     with pytest.raises(PlaceOrderError) as error:
-        await place_order.ainvoke({"confirmation_id": str(uuid4())}, config=_config("Bearer secret"))
+        await place_order.ainvoke({}, config=_config("Bearer secret", trusted_order_placement_approved=True, trusted_order_confirmation_id=str(uuid4())))
     assert calls == 1
     assert str(error.value) == "Order placement could not be confirmed; check order status before retrying."
 
@@ -313,8 +316,12 @@ async def test_place_order_concurrent_invocations_isolate_tokens(monkeypatch):
     monkeypatch.setattr(module, "call_mcp_tool", fake_call)
     first_id, second_id = str(uuid4()), str(uuid4())
     await asyncio.gather(
-        place_order.ainvoke({"confirmation_id": first_id}, config=_config("Bearer first")),
-        place_order.ainvoke({"confirmation_id": second_id}, config=_config("Bearer second")),
+        place_order.ainvoke({}, config=_config(
+            "Bearer first", trusted_order_confirmation_id=first_id, trusted_order_placement_approved=True
+        )),
+        place_order.ainvoke({}, config=_config(
+            "Bearer second", trusted_order_confirmation_id=second_id, trusted_order_placement_approved=True
+        )),
     )
     assert sorted(received) == sorted([("Bearer first", first_id), ("Bearer second", second_id)])
 
@@ -339,9 +346,10 @@ async def test_place_order_runs_in_compiled_toolnode(monkeypatch):
     app = graph.compile()
     output = await app.ainvoke(
         {"messages": [AIMessage(content="", tool_calls=[{
-            "type": "tool_call", "name": "place_order", "args": {"confirmation_id": confirmation_id}, "id": "place-call",
+            "type": "tool_call", "name": "place_order", "args": {}, "id": "place-call",
         }])]},
-        config=_config("Bearer graph-place"),
+        config=_config("Bearer graph-place", trusted_order_confirmation_id=confirmation_id,
+                       trusted_order_placement_approved=True),
     )
     assert received == [("Bearer graph-place", confirmation_id)]
     assert output["messages"][-1].tool_call_id == "place-call"
@@ -692,3 +700,29 @@ async def test_tracking_tools_reject_malformed_or_nonfinite_decimal_strings(monk
     assert "invalid" in str(error.value).lower()
     if bad_value:
         assert bad_value not in str(error.value)
+
+
+@pytest.mark.anyio
+async def test_place_order_ignores_model_supplied_confirmation_argument(monkeypatch):
+    from agent.tools import orders as module
+    from agent.tools.orders import PlaceOrderError, place_order
+
+    trusted_confirmation_id = str(uuid4())
+    supplied_confirmation_id = str(uuid4())
+    received = []
+
+    async def fake_call(_url, _token, _name, arguments):
+        received.append(arguments)
+        raise RuntimeError("test response unavailable")
+
+    monkeypatch.setattr(module, "call_mcp_tool", fake_call)
+    with pytest.raises(PlaceOrderError):
+        await place_order.ainvoke(
+            {"confirmation_id": supplied_confirmation_id},
+            config=_config(
+                "Bearer placement-token",
+                trusted_order_confirmation_id=trusted_confirmation_id,
+                trusted_order_placement_approved=True,
+            ),
+        )
+    assert received == [{"confirmation_id": trusted_confirmation_id}]

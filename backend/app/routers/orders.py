@@ -4,13 +4,15 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, selectinload
 
-from backend.app.auth import get_current_user
+from backend.app.auth import get_auth_settings, get_current_user
+from backend.app.config import Settings
 from backend.app.database import get_db
-from backend.app.models import Cart, CartItem, Order, OrderConfirmation, OrderItem, User
+from backend.app.models import Cart, CartItem, ConversationSession, Order, OrderConfirmation, OrderItem, User
 from backend.app.routers.cart import _profile_for_user, _validate_cart
 from backend.app.schemas import (
     OrderPreviewItem,
@@ -18,6 +20,7 @@ from backend.app.schemas import (
     OrderPreviewResponse,
     OrderPlacementRequest,
     OrderPlacementResponse,
+    OrderPlacementStatusResponse,
     OrderTrackingResponse,
 )
 from backend.app.services.order_confirmations import (
@@ -26,6 +29,11 @@ from backend.app.services.order_confirmations import (
     issue_confirmation,
 )
 from backend.app.services.order_simulator import advance_order_once, order_eta_minutes
+from backend.app.services.commerce_execution_authorization import (
+    CartExecutionGrantDenied,
+    authorize_cart_mutation_in_transaction,
+    verify_cart_execution_grant,
+)
 
 router = APIRouter(prefix="/api/orders", tags=["orders"])
 HIGH_VALUE_THRESHOLD = Decimal("2000.00")
@@ -103,6 +111,17 @@ def _owned_order_query(order_id: UUID, user_id: UUID):
     )
 
 
+def _owned_order_query_by_confirmation(confirmation_id: UUID, user_id: UUID):
+    return (
+        select(Order)
+        .where(Order.confirmation_id == confirmation_id, Order.user_id == user_id)
+        .options(
+            selectinload(Order.items).selectinload(OrderItem.dish),
+            selectinload(Order.restaurant),
+        )
+    )
+
+
 def _order_response(order: Order) -> OrderTrackingResponse:
     return OrderTrackingResponse(
         id=order.id,
@@ -135,6 +154,60 @@ def get_order(
     return _order_response(order)
 
 
+@router.get(
+    "/sessions/{session_id}/placement-status",
+    response_model=OrderPlacementStatusResponse,
+)
+def get_chat_placement_status(
+    session_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> OrderPlacementStatusResponse:
+    """Recover a chat placement outcome without exposing its confirmation secret."""
+    conversation = db.scalar(
+        select(ConversationSession).where(
+            ConversationSession.id == session_id,
+            ConversationSession.user_id == current_user.id,
+        )
+    )
+    if conversation is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found")
+    confirmation_id = conversation.pending_order_confirmation_id
+    if confirmation_id is None:
+        return OrderPlacementStatusResponse(status="NO_PENDING_CONFIRMATION")
+    confirmation = db.scalar(
+        select(OrderConfirmation).where(
+            OrderConfirmation.id == confirmation_id,
+            OrderConfirmation.user_id == current_user.id,
+        )
+    )
+    if confirmation is None:
+        return OrderPlacementStatusResponse(status="UNAVAILABLE")
+    order = db.scalar(_owned_order_query_by_confirmation(confirmation_id, current_user.id))
+    if order is not None:
+        return OrderPlacementStatusResponse(
+            status="PLACED",
+            order=OrderPlacementResponse(
+                id=order.id,
+                status=order.status,
+                restaurant=order.restaurant,
+                items=order.items,
+                subtotal=order.subtotal,
+                total=order.total,
+                currency=order.currency,
+                created_at=order.created_at,
+                eta_minutes=order_eta_minutes(order),
+            ),
+        )
+    if confirmation.consumed_at is not None:
+        return OrderPlacementStatusResponse(status="UNAVAILABLE")
+    expiry = confirmation.expires_at
+    if expiry.tzinfo is None:
+        expiry = expiry.replace(tzinfo=UTC)
+    state = "AWAITING_CONFIRMATION" if expiry > datetime.now(UTC) else "EXPIRED"
+    return OrderPlacementStatusResponse(status=state)
+
+
 @router.post("/{order_id}/cancel", response_model=OrderTrackingResponse)
 def cancel_order(
     order_id: UUID,
@@ -162,17 +235,63 @@ def cancel_order(
 @router.post("", response_model=OrderPlacementResponse, status_code=status.HTTP_201_CREATED)
 def place_order(
     request: OrderPlacementRequest,
+    http_response: Response,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    settings: Settings = Depends(get_auth_settings),
+    execution_grant: str | None = Header(default=None, alias="X-Twiggy-Execution-Grant"),
 ) -> OrderPlacementResponse:
-    """Atomically consume a confirmation, persist an order, and check out its cart."""
+    """Atomically fence, consume a preview, persist one order, and check out its cart."""
     user_id = current_user.id
+    try:
+        claims = verify_cart_execution_grant(
+            execution_grant, user_id=user_id, settings=settings, required=True
+        )
+    except CartExecutionGrantDenied:
+        db.rollback()
+        raise HTTPException(
+            status_code=403,
+            detail="Execution authorization is invalid, expired, or unavailable",
+        ) from None
+    assert claims is not None
     # get_current_user has already run a read query in this session. End that
     # transaction so the placement transaction below owns all writes atomically.
     db.rollback()
 
     try:
         with db.begin():
+            authorize_cart_mutation_in_transaction(db, user_id=user_id, claims=claims)
+            confirmation = db.scalar(
+                select(OrderConfirmation)
+                .where(
+                    OrderConfirmation.id == request.confirmation_id,
+                    OrderConfirmation.user_id == user_id,
+                )
+                .with_for_update()
+            )
+            if confirmation is None:
+                raise _invalid_confirmation()
+
+            # A placement retry for the same single-use confirmation is a
+            # read of the already-created order, never a second mutation.
+            existing_order = db.scalar(
+                _owned_order_query_by_confirmation(request.confirmation_id, user_id)
+            )
+            if existing_order is not None:
+                http_response.status_code = status.HTTP_200_OK
+                response_model = OrderPlacementResponse(
+                    id=existing_order.id,
+                    status=existing_order.status,
+                    restaurant=existing_order.restaurant,
+                    items=existing_order.items,
+                    subtotal=existing_order.subtotal,
+                    total=existing_order.total,
+                    currency=existing_order.currency,
+                    created_at=existing_order.created_at,
+                    eta_minutes=order_eta_minutes(existing_order),
+                )
+                return response_model
+
             cart = _owned_active_cart(db, user_id, lock=True)
             if cart is None or not cart.items or cart.restaurant is None:
                 raise _invalid_confirmation()
@@ -180,16 +299,7 @@ def place_order(
             profile = _profile_for_user(db, user_id)
             _validate_cart(cart, profile)
             subtotal = _cart_subtotal(cart)
-            confirmation = db.scalar(
-                select(OrderConfirmation)
-                .where(
-                    OrderConfirmation.id == request.confirmation_id,
-                    OrderConfirmation.user_id == user_id,
-                    OrderConfirmation.cart_id == cart.id,
-                )
-                .with_for_update()
-            )
-            if confirmation is None:
+            if confirmation.cart_id != cart.id:
                 raise _invalid_confirmation()
             try:
                 delivery_latitude = Decimal(str(confirmation.cart_snapshot["delivery_latitude"]))
@@ -220,6 +330,7 @@ def place_order(
             order = Order(
                 user_id=user_id,
                 restaurant_id=cart.restaurant_id,
+                confirmation_id=confirmation.id,
                 status="PLACED",
                 delivery_address_snapshot={
                     "latitude": str(delivery_latitude),
@@ -261,6 +372,18 @@ def place_order(
                 created_at=order.created_at,
                 eta_minutes=order_eta_minutes(order),
             )
+    except CartExecutionGrantDenied:
+        db.rollback()
+        raise HTTPException(
+            status_code=403,
+            detail="Execution authorization is invalid, expired, or unavailable",
+        ) from None
+    except OperationalError:
+        db.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail="Order placement is temporarily unavailable",
+        ) from None
     except HTTPException:
         raise
 

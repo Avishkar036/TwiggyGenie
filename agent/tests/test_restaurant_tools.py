@@ -297,7 +297,7 @@ def test_central_registry_has_eight_unique_tools_and_expected_schemas():
         "get_menu": {"restaurant_id", "veg_type", "jain_friendly", "max_price", "max_spice_level", "skip", "limit"},
         "add_to_cart": {"dish_id", "quantity"}, "view_cart": set(),
         "preview_order": {"delivery_latitude", "delivery_longitude"},
-        "place_order": {"confirmation_id"}, "track_order": {"order_id"}, "cancel_order": {"order_id"},
+        "place_order": set(), "track_order": {"order_id"}, "cancel_order": {"order_id"},
     }
     assert len(AGENT_TOOLS) == 8
     assert len({item.name for item in AGENT_TOOLS}) == 8

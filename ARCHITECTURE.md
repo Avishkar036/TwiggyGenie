@@ -454,15 +454,10 @@ conversation, and pending retry payload/key; the frontend cannot resume the
 turn or determine an uncertain outcome after refresh. Live mode does not claim
 that failed or uncertain requests had no effects.
 
-The current conversational API remains limited to restaurant search, menu
-retrieval, cart operations, and preview. `place_order`, `cancel_order`, and
-`track_order` are excluded from the chat executable allowlist; operator
-reconciliation is not exposed. Live mode does not enable those capabilities.
-
-The chat graph's current executable tool allowlist is explicitly limited to
-`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, and `preview_order`.
-`place_order`, `cancel_order`, and `track_order` remain excluded from the current
-chat executable allowlist, including when the frontend is in Live mode.
+The authenticated chat executable allowlist includes restaurant search, menu
+retrieval, cart operations, order preview, and confirmation-gated order
+placement. cancel_order and track_order remain excluded from chat; operator
+reconciliation is internal-only.
 
 ### Phase 6C.1 restaurant discovery UI
 
@@ -524,3 +519,52 @@ that response. Unit prices and subtotal are Decimal JSON strings. A future
 Live cart can map only real catalog dish IDs and quantities; client-side Demo
 prices cannot establish Commerce prices, and the backend remains authoritative
 for dietary validation, one-restaurant enforcement, and price snapshots.
+
+
+### Phase 6 confirmation-gated chat placement
+
+POST /api/orders/preview remains the only source of a placement confirmation.
+Commerce binds its one-use confirmation to the authenticated owner, active cart,
+cart version and snapshot hash, and a short expiry. The confirmation is issued
+only after any separate high-value acknowledgment. Chat captures the confirmation
+identifier in request-local server context, removes it and saved coordinates from
+the tool result before model continuation, and stores the private identifier only
+on the authenticated conversation session in the same transaction that saves the
+preview response and completes its turn.
+
+Placement approval is derived at the authenticated chat boundary from the exact
+current customer message. The owned session must hold a current unexpired
+confirmation and its latest assistant response must be the matching deterministic
+preview prompt. Ambiguous phrases and model-generated confirmed flags do not
+authorize placement. Once the application validates the exact approval, the graph
+constructs one server-approved place_order tool call; the model tool schema has
+no arguments. The guard removes any model-supplied arguments, and the agent tool
+takes the private confirmation only from trusted server configuration.
+
+The first-party MCP server forwards the request-scoped RS256 execution grant to
+Commerce. POST /api/orders independently verifies the customer JWT and signed
+grant, then checks the exact owner, turn, session or turn scope, generation,
+active claim, and ACTIVE fence inside the same transaction that locks and
+consumes the confirmation, checks the current cart snapshot, creates the order,
+and checks out the cart. The confirmation ID has a unique nullable link from the
+order, making a repeated Commerce request for that same confirmation return the
+existing order rather than place a second one. Other confirmations remain
+one-use. Cart changes, expiry, wrong ownership, a missing grant, or a revoked
+fence fail closed. No payment or external fulfillment service is invoked.
+
+After successful Commerce placement, chat returns the actual Commerce order ID,
+status, and total. The graph history stores only a safe placement summary; the
+confirmation credential and execution grant are never model-visible or persisted.
+If Commerce commits but chat finalization fails, the turn becomes UNCERTAIN and
+its fence is revoked without retrying placement. The conversation retains its
+private confirmation link so an authenticated owner can use
+GET /api/orders/sessions/{session_id}/placement-status to learn whether the
+order was placed. That status route does not expose the confirmation ID and does
+not initiate a new placement. A same-key UNCERTAIN chat request is rejected.
+
+Revision 20261226_10_chat_order_confirmation adds the private session-to-preview
+link and unique order-to-confirmation link. Its downgrade refuses while either
+link is in use because dropping those links would remove the durable recovery
+association. No frontend API or control was added for order placement in this
+increment; Live chat can display the assistant's explicit preview and placement
+responses. No frontend network call directly places an order.

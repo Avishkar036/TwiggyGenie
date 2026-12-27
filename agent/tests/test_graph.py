@@ -33,7 +33,8 @@ def test_graph_binds_exact_explicit_chat_tool_allowlist():
     graph = create_agent_graph(model=model)
     assert tuple(tool.name for tool in model.bound) == CHAT_TOOL_NAMES
     assert tuple(tool.name for tool in EXECUTABLE_TOOLS) == CHAT_TOOL_NAMES
-    assert BLOCKED_TOOLS == {"track_order", "place_order", "cancel_order"}
+    assert BLOCKED_TOOLS == {"track_order", "cancel_order"}
+    assert "place_order" in CHAT_TOOL_NAMES
     assert graph is not None
 
 
@@ -187,7 +188,7 @@ def test_graph_keeps_tracking_in_central_registry_but_not_chat_allowlist():
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("blocked_name", ["track_order", "place_order", "cancel_order"])
+@pytest.mark.parametrize("blocked_name", ["track_order", "cancel_order"])
 async def test_injected_forbidden_tool_call_never_reaches_mcp(monkeypatch, blocked_name):
     from agent.tools import orders, restaurants
     calls = []
@@ -604,3 +605,81 @@ async def test_concurrent_users_isolate_tokens_locations_dishes_results_and_hist
         assert "confirmation_id" not in str(preview.content) and "delivery_latitude" not in str(preview.content)
         assert f"Done for {user}" in result["messages"][-1].content
     assert model.configs and all(value is None for value in model.configs)
+
+
+@pytest.mark.anyio
+async def test_explicit_approval_triggers_one_private_placement_without_model_or_history_leak(monkeypatch):
+    from agent.tools import orders
+    from agent.order_action_policy import ORDER_APPROVAL_PHRASE
+
+    confirmation_id = str(uuid4())
+    order_id = str(uuid4())
+    mcp_calls = []
+
+    async def fake_call(url, token, name, arguments):
+        mcp_calls.append((url, token, name, arguments))
+        return SimpleNamespace(is_error=False, structured_content={
+            "id": order_id,
+            "status": "PLACED",
+            "restaurant": {
+                "id": "R001", "name": "Leaf", "city": "Pune", "cuisine": "Indian",
+                "description": "", "lat": "18", "lng": "73", "rating": "4.5",
+                "open_hours": "10-22", "is_open": True, "price_band": 2,
+            },
+            "items": [],
+            "subtotal": "250.00",
+            "total": "250.00",
+            "currency": "INR",
+            "created_at": "2026-12-27T10:00:00+00:00",
+            "eta_minutes": 25,
+        }, content=[])
+
+    monkeypatch.setattr(orders, "call_mcp_tool", fake_call)
+    model = FakeChatModel([])
+    result = await create_agent_graph(model=model).ainvoke(
+        {"messages": [HumanMessage(content=ORDER_APPROVAL_PHRASE)]},
+        config={"configurable": {
+            "mcp_url": "http://localhost:8001/mcp",
+            "authorization": "Bearer private-customer",
+            "trusted_order_confirmation_id": confirmation_id,
+            "trusted_order_placement_approved": True,
+        }},
+    )
+
+    assert len(mcp_calls) == 1
+    assert mcp_calls[0][2:] == ("place_order", {"confirmation_id": confirmation_id})
+    assert model.inputs == []
+    assert result["messages"][-1].content == f"Commerce confirmed the order was placed. Status: PLACED. Total: {chr(0x20b9)}250.00 INR."
+    history = repr(result["messages"])
+    assert confirmation_id not in history
+    assert "Bearer private-customer" not in history
+    placement_call = next(message for message in result["messages"] if getattr(message, "tool_calls", None))
+    assert placement_call.tool_calls[0]["args"] == {}
+
+
+@pytest.mark.anyio
+async def test_model_supplied_confirmation_or_confirmed_flag_cannot_place_order(monkeypatch):
+    model = FakeChatModel([
+        AIMessage(content="", tool_calls=[{
+            "type": "tool_call", "name": "place_order",
+            "args": {"confirmation_id": str(uuid4()), "confirmed": True}, "id": "untrusted-place",
+        }]),
+    ])
+    calls = []
+
+    async def fake_call(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    from agent.tools import orders
+    monkeypatch.setattr(orders, "call_mcp_tool", fake_call)
+    result = await create_agent_graph(model=model).ainvoke(
+        {"messages": [HumanMessage(content="Looks good")]},
+        config={"configurable": {
+            "mcp_url": "http://localhost:8001/mcp",
+            "authorization": "Bearer private-customer",
+            "trusted_order_placement_approved": False,
+        }},
+    )
+    assert calls == []
+    assert "I did not place an order" in result["messages"][-1].content
+    assert "No order was placed" not in repr(result["messages"])

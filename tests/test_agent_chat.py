@@ -1061,7 +1061,7 @@ def test_chat_builds_server_config_and_returns_minimal_response(chat_context,mon
     cfg=seen["config"]["configurable"]
     assert cfg=={"mcp_url":"http://mcp.internal/mcp","authorization":f"Bearer {token}",
                  "trusted_profile_city":"Pune","supported_cities":SETTINGS.supported_cities,
-                 "saved_delivery_location_available":False}
+                 "saved_delivery_location_available":False, "trusted_order_confirmation_available":False, "trusted_order_placement_approved":False, "trusted_high_value_preview_acknowledged":False, "high_value_acknowledged":False}
     assert len(seen["messages"])==1 and isinstance(seen["messages"][0],HumanMessage)
     serialized=response.text+repr(seen["messages"])
     assert token not in serialized and "mcp.internal" not in serialized and "user_id" not in body
@@ -1705,6 +1705,8 @@ def test_delayed_stale_session_snapshot_conflicts_before_graph_execution(chat_co
             id=row.id,
             version=row.version,
             conversation_state={"messages": list(row.conversation_state["messages"])},
+            pending_order_confirmation_id=row.pending_order_confirmation_id,
+            pending_order_high_value_ack=row.pending_order_high_value_ack,
         )
         # End the read transaction and return its connection before waiting,
         # keeping the concurrency test representative of the route's short DB

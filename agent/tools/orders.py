@@ -13,6 +13,7 @@ from langchain_core.tools import tool
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from agent.mcp_client import MCPClientArgumentError, MCPClientError, call_mcp_tool
+from agent.order_action_context import capture_preview_result, mark_order_placed
 from agent.tools._decimals import parse_finite_decimal
 
 
@@ -28,13 +29,6 @@ class PreviewOrderError(RuntimeError):
 
 class PlaceOrderArguments(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    confirmation_id: str
-
-    @field_validator("confirmation_id")
-    @classmethod
-    def validate_uuid_string(cls, value: str) -> str:
-        UUID(value)
-        return value
 
 
 class PlaceOrderError(RuntimeError):
@@ -207,7 +201,12 @@ async def preview_order(
         raise PreviewOrderError("Order preview is unavailable.") from None
     except Exception:
         raise PreviewOrderError("Order preview is unavailable.") from None
-    return _decode_preview(result)
+    decoded = _decode_preview(result)
+    capture_preview_result(
+        UUID(decoded["confirmation_id"]) if decoded["confirmation_id"] is not None else None,
+        decoded["requires_explicit_confirmation"],
+    )
+    return decoded
 
 
 class _PlacementItem(BaseModel):
@@ -296,26 +295,31 @@ def _decode_placed_order(result: Any) -> dict[str, Any]:
 
 
 @tool("place_order", args_schema=PlaceOrderArguments)
-async def place_order(confirmation_id: str, *, config: RunnableConfig) -> dict[str, Any]:
-    """Place an order with a backend-issued preview confirmation exactly once."""
+async def place_order(*, config: RunnableConfig) -> dict[str, Any]:
+    """Place the exact pending preview only after trusted current-turn approval."""
     mcp_url = _context(config, "mcp_url")
     authorization = _context(config, "authorization")
     if not isinstance(mcp_url, str) or not isinstance(authorization, str):
         raise PlaceOrderError("Authentication context is required.")
-    # Validate without normalizing the backend-issued value.
+    confirmation_id = _context(config, "trusted_order_confirmation_id")
+    if _context(config, "trusted_order_placement_approved") is not True:
+        raise PlaceOrderError("An explicit customer confirmation is required before placement.")
     try:
-        UUID(confirmation_id)
+        parsed_confirmation_id = UUID(str(confirmation_id))
     except (ValueError, TypeError, AttributeError):
-        raise PlaceOrderError("A valid backend order confirmation is required.") from None
+        raise PlaceOrderError("A current backend order confirmation is required.") from None
     try:
         result = await call_mcp_tool(
-            mcp_url, authorization, "place_order", {"confirmation_id": confirmation_id}
+            mcp_url, authorization, "place_order", {"confirmation_id": str(parsed_confirmation_id)}
         )
     except (MCPClientArgumentError, MCPClientError):
         raise PlaceOrderError("Order placement could not be confirmed; check order status before retrying.") from None
     except Exception:
         raise PlaceOrderError("Order placement could not be confirmed; check order status before retrying.") from None
-    return _decode_placed_order(result)
+    decoded = _decode_placed_order(result)
+    mark_order_placed(UUID(decoded["id"]), decoded["status"], str(decoded["total"]))
+    # Keep internal order identifiers and delivery details out of persisted tool messages.
+    return {"status": decoded["status"], "total": str(decoded["total"]), "currency": decoded["currency"]}
 
 
 class _TrackingItem(BaseModel):

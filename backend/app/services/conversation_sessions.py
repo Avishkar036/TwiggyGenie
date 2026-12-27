@@ -31,7 +31,7 @@ from backend.app.models import ConversationSession
 MAX_MESSAGES = 100
 MAX_MESSAGE_CHARS = 20_000
 MAX_STATE_BYTES = 256_000
-_EXECUTABLE_TOOL_NAMES = frozenset(tool.name for tool in AGENT_TOOLS if tool.name not in {"place_order", "cancel_order"})
+_EXECUTABLE_TOOL_NAMES = frozenset(tool.name for tool in AGENT_TOOLS if tool.name != "cancel_order")
 _TOOL_ARGUMENT_SCHEMAS = {
     tool.name: tool.args_schema
     for tool in AGENT_TOOLS
@@ -500,6 +500,15 @@ def _validate_tool_summary(tool_name: str, content: Any) -> None:
             if isinstance(item["quantity"], bool) or not isinstance(item["quantity"], int) or item["quantity"] <= 0:
                 raise InvalidConversationState("Order tracking result is not a safe summary.")
             _require_number(item["unit_price"], nonnegative=True)
+    elif tool_name == "place_order":
+        placement_fields = {"status", "total", "currency"}
+        if not isinstance(payload, dict) or set(payload) != placement_fields:
+            raise InvalidConversationState("Order placement result is not a safe summary.")
+        if payload["status"] not in {
+            "PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"
+        } or payload["currency"] != "INR":
+            raise InvalidConversationState("Order placement result is not a safe summary.")
+        _require_number(payload["total"], nonnegative=True)
     else:
         # Order lifecycle responses carry internal order identifiers and remain
         # unpersistable in chat.

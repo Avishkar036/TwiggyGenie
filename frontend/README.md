@@ -71,9 +71,12 @@ of an uncertain turn after refresh, so do not assume it had no backend effects.
 
 `src/services/chatApi.ts` implements the typed authenticated chat boundary.
 `VITE_API_BASE_URL` is a URL only, never a place for tokens or private backend
-secrets. Live mode does not enable order placement, cancellation, tracking, or
-operator reconciliation. The backend chat allowlist currently includes
-restaurant search, menu retrieval, cart operations, and order preview only. A
+secrets. Live mode can display confirmation-gated order placement after a
+Commerce preview; the customer must send the exact displayed confirmation phrase
+in that conversation. The backend checks the current preview, owner, and signed
+execution fence again. No payment or external fulfillment is performed.
+Cancellation and tracking remain excluded from the chat allowlist, and operator
+reconciliation remains internal-only. A
 cart-add call is accepted only after a real `get_menu` result in the current
 owner's conversation and an explicit dish-name selection in the latest customer
 message. An order preview uses the optional validated delivery point saved on the

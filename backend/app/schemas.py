@@ -193,6 +193,11 @@ class OrderPlacementResponse(BaseModel):
     eta_minutes: int | None = Field(default=None, ge=0)
 
 
+class OrderPlacementStatusResponse(BaseModel):
+    status: Literal["NO_PENDING_CONFIRMATION", "AWAITING_CONFIRMATION", "EXPIRED", "PLACED", "UNAVAILABLE"]
+    order: OrderPlacementResponse | None = None
+
+
 class OrderTrackingResponse(BaseModel):
     id: UUID
     status: OrderStatus

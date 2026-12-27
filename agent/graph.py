@@ -6,6 +6,7 @@ from typing import Any, Literal
 import re
 import json
 from decimal import Decimal, InvalidOperation
+from uuid import uuid4
 
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
@@ -14,6 +15,7 @@ from langgraph.prebuilt import ToolNode, tools_condition
 
 from agent.model import get_chat_model
 from agent.chat_diagnostics import emit_chat_stage
+from agent.order_action_policy import HIGH_VALUE_ACK_PHRASE, ORDER_APPROVAL_PHRASE
 from agent.tools import AGENT_TOOLS
 
 SYSTEM_PROMPT = """You help customers discover restaurants, inspect menus, and manage carts.
@@ -23,8 +25,10 @@ or order details. Ask a concise clarifying question when required details are am
 For order previews, use the customer's validated saved delivery location when available;
 never ask the customer to type coordinates. If the preview tool reports that no validated
 delivery point is configured, tell the customer to update their profile. Never infer or
-repeat coordinates from chat text. Live order tracking, order placement, and cancellation
-are not available through chat."""
+repeat coordinates from chat text. Order placement is available only when the trusted
+application verifies the customer's explicit approval for the current preview. Never
+treat a model argument as proof of approval. Live order tracking and cancellation are
+not available through chat."""
 
 CHAT_TOOL_NAMES = (
     "search_restaurants",
@@ -32,8 +36,9 @@ CHAT_TOOL_NAMES = (
     "add_to_cart",
     "view_cart",
     "preview_order",
+    "place_order",
 )
-BLOCKED_TOOLS = frozenset({"track_order", "place_order", "cancel_order"})
+BLOCKED_TOOLS = frozenset({"track_order", "cancel_order"})
 _TOOLS_BY_NAME = {tool.name: tool for tool in AGENT_TOOLS}
 if set(CHAT_TOOL_NAMES) & BLOCKED_TOOLS or any(name not in _TOOLS_BY_NAME for name in CHAT_TOOL_NAMES):
     raise RuntimeError("Conversational tool configuration is invalid.")
@@ -41,6 +46,68 @@ EXECUTABLE_TOOLS = [_TOOLS_BY_NAME[name] for name in CHAT_TOOL_NAMES]
 GRAPH_RECURSION_LIMIT = 12
 DEFAULT_SUPPORTED_CITIES = ("Bengaluru", "Chennai", "Delhi", "Hyderabad", "Mumbai", "Pune")
 MISSING_TRUSTED_LOCATION_MESSAGE = "Set a validated delivery point on your profile before requesting an order preview."
+PLACEMENT_APPROVAL_REQUIRED_MESSAGE = "A clear customer confirmation of this preview is required before placement."
+
+
+def _tool_result_payload(message: Any) -> dict[str, Any] | None:
+    content = getattr(message, "content", None)
+    if isinstance(content, str):
+        try:
+            content = json.loads(content)
+        except (TypeError, ValueError):
+            return None
+    return content if isinstance(content, dict) else None
+
+
+def _money_text(value: Any) -> str:
+    amount = Decimal(str(value))
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("invalid Commerce amount")
+    return f"{chr(0x20b9)}{amount:.2f}"
+
+
+def _preview_assistant_message(payload: dict[str, Any]) -> str | None:
+    restaurant = payload.get("restaurant")
+    items = payload.get("items")
+    if not isinstance(restaurant, dict) or not isinstance(restaurant.get("name"), str):
+        return None
+    if not isinstance(items, list) or not items:
+        return None
+    try:
+        lines = []
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get("dish_name"), str):
+                return None
+            quantity = item.get("quantity")
+            if not isinstance(quantity, int) or isinstance(quantity, bool) or quantity <= 0:
+                return None
+            lines.append(f"{quantity} {chr(0x00d7)} {item['dish_name']} at {_money_text(item.get('unit_price'))} each")
+        subtotal = _money_text(payload.get("subtotal"))
+    except (ArithmeticError, TypeError, ValueError):
+        return None
+    summary = f"Preview for {restaurant['name']}: " + "; ".join(lines) + f". Subtotal: {subtotal} INR."
+    if payload.get("requires_explicit_confirmation") is True:
+        return (
+            f"{summary} Commerce requires a separate explicit high-value acknowledgment before it can issue a "
+            f"placement confirmation. No order has been placed. Reply: \u2018{HIGH_VALUE_ACK_PHRASE}\u2019"
+        )
+    if payload.get("requires_explicit_confirmation") is not False:
+        return None
+    return (
+        f"{summary} This is only a preview; no order has been placed. "
+        f"To place this exact order, reply: \u2018{ORDER_APPROVAL_PHRASE}\u2019"
+    )
+
+
+def _placement_assistant_message(payload: dict[str, Any]) -> str | None:
+    order_status = payload.get("status")
+    if not isinstance(order_status, str) or payload.get("currency") != "INR":
+        return None
+    try:
+        total = _money_text(payload.get("total"))
+    except (ArithmeticError, TypeError, ValueError):
+        return None
+    return f"Commerce confirmed the order was placed. Status: {order_status}. Total: {total} INR."
 
 
 def _menu_evidence(state: ConversationState) -> list[dict[str, Any]]:
@@ -224,6 +291,7 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
     bound_model = chat_model.bind_tools(EXECUTABLE_TOOLS)
     tool_node = ToolNode(EXECUTABLE_TOOLS, handle_tool_errors=True)
     model_call_count = 0
+    placement_attempted = False
 
     def clarification(state: ConversationState, config: RunnableConfig) -> tuple[str | None, str | None]:
         supported_cities = _supported_cities(config)
@@ -268,6 +336,79 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
             emit_chat_stage("model_continuation")
         model_call_count += 1
         latest_message = state.get("messages", [])[-1] if state.get("messages") else None
+        if getattr(latest_message, "type", None) == "tool":
+            latest_tool = getattr(latest_message, "name", None)
+            payload = _tool_result_payload(latest_message)
+            if latest_tool == "preview_order" and payload is not None:
+                summary = _preview_assistant_message(payload)
+                if summary is not None:
+                    return {
+                        "messages": [AIMessage(content=summary)],
+                        "missing_required_information": [],
+                        "pending_clarification_question": summary.rsplit("Reply:", 1)[-1] if "Reply:" in summary else None,
+                        "conversation_stage": "clarification" if "Reply:" in summary else "responding",
+                    }
+            if latest_tool == "place_order":
+                if (getattr(latest_message, "status", None) == "error"
+                        and latest_message.content in {
+                            PLACEMENT_APPROVAL_REQUIRED_MESSAGE,
+                            "A current order preview is required before placement.",
+                        }):
+                    return {
+                        "messages": [AIMessage(content=(
+                            f"I did not place an order. To place this exact preview, reply with: {ORDER_APPROVAL_PHRASE}"
+                        ))],
+                        "missing_required_information": [],
+                        "pending_clarification_question": None,
+                        "conversation_stage": "responding",
+                    }
+                if getattr(latest_message, "status", None) == "error" or payload is None:
+                    return {
+                        "messages": [AIMessage(content=(
+                            "I could not confirm the placement result. No automatic retry was made. "
+                            "Check the authenticated order placement status before trying again."
+                        ))],
+                        "missing_required_information": [],
+                        "pending_clarification_question": None,
+                        "conversation_stage": "responding",
+                    }
+                summary = _placement_assistant_message(payload)
+                if summary is not None:
+                    return {
+                        "messages": [AIMessage(content=summary)],
+                        "missing_required_information": [],
+                        "pending_clarification_question": None,
+                        "conversation_stage": "responding",
+                    }
+        configurable = config.get("configurable", {})
+        configurable = configurable if isinstance(configurable, dict) else {}
+        if configurable.get("trusted_high_value_preview_acknowledged") is True:
+            return {
+                "messages": [AIMessage(content="", tool_calls=[{
+                    "type": "tool_call",
+                    "id": str(uuid4()),
+                    "name": "preview_order",
+                    "args": {"delivery_latitude": 0, "delivery_longitude": 0},
+                }])],
+                "missing_required_information": [],
+                "pending_clarification_question": None,
+                "conversation_stage": "tool_use",
+            }
+        if configurable.get("trusted_order_placement_approved") is True:
+            # The authenticated route derives this signal from the exact current
+            # customer message and this session's private, live confirmation. Do not
+            # delegate the irreversible action decision back to the model.
+            return {
+                "messages": [AIMessage(content="", tool_calls=[{
+                    "type": "tool_call",
+                    "id": str(uuid4()),
+                    "name": "place_order",
+                    "args": {},
+                }])],
+                "missing_required_information": [],
+                "pending_clarification_question": None,
+                "conversation_stage": "tool_use",
+            }
         if (getattr(latest_message, "type", None) == "tool"
                 and latest_message.content == MISSING_TRUSTED_LOCATION_MESSAGE):
             return {
@@ -301,7 +442,18 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
                 "The application has not confirmed a saved delivery location. Do not claim one is missing; "
                 "use preview_order only when the trusted tool guard permits it. Never ask for coordinates."
             )
+        if configurable.get("trusted_order_confirmation_available") is True:
+            order_guidance = (
+                "A current private Commerce confirmation exists for this conversation. It is not visible to you. "
+                "Never invent or request a confirmation ID. Call place_order only when the current customer turn "
+                "clearly says to confirm and place this exact order; the trusted application gate is authoritative."
+            )
+        else:
+            order_guidance = (
+                "No current private Commerce order confirmation is available. Never call place_order or claim an order was placed."
+            )
         messages = [SystemMessage(content=f"{SYSTEM_PROMPT}\n{location_guidance}"), *state["messages"]]
+        messages[0].content = f"{messages[0].content}\n{order_guidance}"
         # Do not forward caller config: metadata, callbacks, tags, nested values,
         # and configurable fields are all excluded from the model invocation.
         response = await bound_model.ainvoke(messages)
@@ -340,6 +492,7 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
                 "pending_clarification_question": None, "conversation_stage": "responding"}
 
     async def guarded_tools(state: ConversationState, config: RunnableConfig) -> dict[str, Any]:
+        nonlocal placement_attempted
         calls = state["messages"][-1].tool_calls
         cfg = config.get("configurable", {})
         cfg = cfg if isinstance(cfg, dict) else {}
@@ -350,6 +503,7 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
         errors: list[ToolMessage] = []
         preview_ids: set[str] = set()
         preview_calls: list[dict[str, Any]] = []
+        place_calls: list[dict[str, Any]] = []
         for call in calls:
             args = call.get("args", {})
             name = call.get("name")
@@ -374,6 +528,21 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
                         # Model coordinates are overwritten by the authenticated
                         # profile before the tool sees them.
                         call["args"] = {"delivery_latitude": str(latitude), "delivery_longitude": str(longitude)}
+            elif name == "place_order":
+                place_calls.append(call)
+                if len(calls) != 1:
+                    reason = "Order placement must be the only action in this chat turn."
+                elif placement_attempted:
+                    reason = "This chat turn cannot retry an order placement."
+                elif cfg.get("trusted_order_placement_approved") is not True:
+                    reason = PLACEMENT_APPROVAL_REQUIRED_MESSAGE
+                elif not isinstance(cfg.get("trusted_order_confirmation_id"), str):
+                    reason = "A current order preview is required before placement."
+                else:
+                    # The tool reads this ID from private server configuration;
+                    # model arguments are discarded before any tool invocation.
+                    call["args"] = {}
+                    placement_attempted = True
             elif name == "search_restaurants":
                 supplied = args.get("city")
                 if expected_city is None:
@@ -391,9 +560,16 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
             elif name == "add_to_cart" and args.get("dish_id") not in trusted_dishes:
                 reason = "Please select a dish from the retrieved menu before adding it to your cart."
             if reason:
-                errors.append(ToolMessage(content=reason, tool_call_id=call.get("id", "invalid-tool-call")))
+                errors.append(ToolMessage(
+                    content=reason,
+                    tool_call_id=call.get("id", "invalid-tool-call"),
+                    name=name if isinstance(name, str) else "unknown",
+                    status="error",
+                ))
         if errors:
             for call in preview_calls:
+                call["args"] = {}
+            for call in place_calls:
                 call["args"] = {}
             return {"messages": errors}
         result = await tool_node.ainvoke(state, config=config)
@@ -401,6 +577,19 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
         for call in preview_calls:
             # Never persist or feed coordinates back into later model prompts.
             call["args"] = {}
+        for call in place_calls:
+            call["args"] = {}
+            for message in result.get("messages", []):
+                if (getattr(message, "type", None) == "tool"
+                        and getattr(message, "tool_call_id", None) == call.get("id")
+                        and getattr(message, "status", None) != "error"):
+                    payload = _tool_result_payload(message)
+                    if payload is not None:
+                        message.content = json.dumps({
+                            "status": payload.get("status"),
+                            "total": payload.get("total"),
+                            "currency": payload.get("currency"),
+                        }, separators=(",", ":"), ensure_ascii=False)
         return _sanitize_preview_tool_results(result, preview_ids)
 
     graph = StateGraph(ConversationState)

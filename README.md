@@ -153,8 +153,10 @@ PostgreSQL verification.
 ## Current boundaries
 
 - Evaluation identities are development-only, not production login accounts.
-- No payment capability is present. `place_order`, `cancel_order`, and
-  `track_order` are excluded from the chat executable allowlist.
+- Chat order placement is gated by the exact current-turn confirmation of a
+  valid Commerce preview. Commerce rechecks the one-use cart snapshot and active
+  execution fence. No payment or external fulfillment is performed.
+  cancel_order and track_order remain excluded from the chat allowlist.
 - Operator reconciliation is internal-only; no public operator endpoint exists.
 - RS256 grants reach MCP and protected cart writes. Other Commerce mutation
   routes retain their separate authorization paths; this is not a claim that

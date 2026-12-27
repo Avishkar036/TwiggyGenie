@@ -446,12 +446,16 @@ def create_app():
         except MissingBearerCredentialsError:
             raise ToolError("Authentication required. Provide a valid bearer token.") from None
 
+        grant_kwargs = _execution_grant_request_kwargs(ctx)
+        if not grant_kwargs:
+            raise ToolError("A current execution authorization is required to place an order.")
+
         try:
             response = await get_commerce_client().request(
                 "POST",
                 "/api/orders",
                 authorization=authorization,
-                **_execution_grant_request_kwargs(ctx),
+                **grant_kwargs,
                 json={"confirmation_id": str(confirmation_id)},
             )
         except httpx2.HTTPError:

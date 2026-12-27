@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+import jwt
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import select
@@ -33,6 +34,7 @@ from backend.app.services.order_confirmations import cart_snapshot_hash, consume
 from backend.app.services.conversation_turns import (
     activate_conversation_execution_fence,
     claim_conversation_session_turn,
+    mark_conversation_turn_uncertain_and_revoke_fence,
 )
 from backend.app.services.execution_grants import issue_execution_grant
 
@@ -404,10 +406,11 @@ def test_placement_rejects_invalid_wrong_user_expired_and_reused_confirmations(o
         "/api/orders", json=_placement_payload(confirmation_id), headers=owner_headers
     )
     assert placed.status_code == 201
-    reused = client.post(
+    repeated = client.post(
         "/api/orders", json=_placement_payload(confirmation_id), headers=owner_headers
     )
-    assert reused.status_code == 409
+    assert repeated.status_code == 200
+    assert repeated.json()["id"] == placed.json()["id"]
 
 
 def test_preview_coordinates_cannot_be_changed_during_placement(order_api) -> None:
@@ -491,7 +494,8 @@ def test_repeated_place_requests_create_at_most_one_order(order_api) -> None:
     first = client.post("/api/orders", json=payload, headers=headers)
     second = client.post("/api/orders", json=payload, headers=headers)
     assert first.status_code == 201
-    assert second.status_code == 409
+    assert second.status_code == 200
+    assert second.json()["id"] == first.json()["id"]
     with session_factory() as session:
         assert session.query(Order).count() == 1
 
@@ -586,3 +590,61 @@ def test_cancel_missing_order_returns_404(order_api) -> None:
         "/api/orders/00000000-0000-0000-0000-000000000001/cancel", headers=headers
     )
     assert response.status_code == 404
+
+
+def test_placement_requires_a_current_signed_execution_grant(order_api) -> None:
+    client, session_factory, (headers, _) = order_api
+    cart = _add_dish(client, headers)
+    preview = client.post("/api/orders/preview", json=_preview_payload(), headers=headers)
+    assert preview.status_code == 200
+    without_grant = {key: value for key, value in headers.items() if key != "X-Twiggy-Execution-Grant"}
+    response = client.post(
+        "/api/orders",
+        json=_placement_payload(preview.json()["confirmation_id"]),
+        headers=without_grant,
+    )
+    assert response.status_code == 403
+    with session_factory() as session:
+        assert session.query(Order).count() == 0
+        assert session.get(Cart, UUID(cart["id"])).status == "active"
+        confirmation = session.get(OrderConfirmation, UUID(preview.json()["confirmation_id"]))
+        assert confirmation.consumed_at is None
+
+
+def test_revoked_execution_fence_cannot_place_previewed_order(order_api) -> None:
+    client, session_factory, (headers, _) = order_api
+    cart = _add_dish(client, headers)
+    preview = client.post("/api/orders/preview", json=_preview_payload(), headers=headers)
+    assert preview.status_code == 200
+    bearer = headers["Authorization"].split(" ", 1)[1]
+    claims = jwt.decode(
+        bearer,
+        TEST_SETTINGS.jwt_secret_key.get_secret_value(),
+        algorithms=["HS256"],
+        issuer=TEST_SETTINGS.jwt_issuer,
+        audience=TEST_SETTINGS.jwt_audience,
+    )
+    user_id = UUID(claims["sub"])
+    with session_factory() as session:
+        turn_id = session.scalar(
+            select(ConversationTurn.id)
+            .where(ConversationTurn.user_id == user_id, ConversationTurn.status == "IN_PROGRESS")
+            .order_by(ConversationTurn.created_at)
+            .limit(1)
+        )
+    assert turn_id is not None
+    with session_factory() as session:
+        mark_conversation_turn_uncertain_and_revoke_fence(
+            session, user_id=user_id, turn_id=turn_id
+        )
+
+    response = client.post(
+        "/api/orders",
+        json=_placement_payload(preview.json()["confirmation_id"]),
+        headers=headers,
+    )
+    assert response.status_code == 403
+    with session_factory() as session:
+        assert session.query(Order).count() == 0
+        assert session.get(Cart, UUID(cart["id"])).status == "active"
+        assert session.get(OrderConfirmation, UUID(preview.json()["confirmation_id"])).consumed_at is None

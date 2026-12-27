@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from agent.mcp_client import MCPClientArgumentError, MCPClientError, call_mcp_tool
 from agent.chat_diagnostics import emit_chat_stage, mark_commerce_mutation_confirmed
+from agent.order_action_context import mark_cart_mutation_confirmed as mark_order_cart_mutation_confirmed
 from agent.tools._decimals import parse_finite_decimal
 
 
@@ -186,6 +187,7 @@ async def add_to_cart(dish_id: str, quantity: int, *, config: RunnableConfig) ->
     decoded = _decode_cart(result)
     emit_chat_stage("after_tool_result")
     mark_commerce_mutation_confirmed()
+    mark_order_cart_mutation_confirmed()
     return decoded
 
 

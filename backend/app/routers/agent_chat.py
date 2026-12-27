@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
@@ -10,13 +11,13 @@ from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from backend.app.auth import get_auth_settings, get_current_user
 from backend.app.config import Settings
 from backend.app.database import get_db
-from backend.app.models import ConversationTurn, User
+from backend.app.models import ConversationTurn, Order, OrderConfirmation, User
 from backend.app.services.conversation_sessions import (
     ConversationSessionNotFound,
     ConversationSessionVersionConflict,
@@ -49,6 +50,7 @@ from backend.app.services.conversation_turns import (
     validate_completed_response,
 )
 from backend.app.services.execution_grants import issue_execution_grant
+from agent.order_action_policy import HIGH_VALUE_ACK_PHRASE, ORDER_APPROVAL_PHRASE, explicitly_acknowledges_high_value, explicitly_approves_order
 
 class SanitizedChatRoute(APIRoute):
     """Hide rejected input values for requests handled by the chat router only."""
@@ -103,6 +105,54 @@ def _has_replayed_message_identity(messages: list[Any] | tuple[Any, ...], prefix
             return True
         seen.add(message_id)
     return False
+
+
+def _last_assistant_prompt_matches(state: dict[str, Any], phrase: str) -> bool:
+    """Approval is valid only after this session displayed the matching prompt."""
+    messages = state.get("messages")
+    if not isinstance(messages, (list, tuple)):
+        return False
+    latest_assistant = next(
+        (message for message in reversed(messages)
+         if getattr(message, "type", None) == "ai"),
+        None,
+    )
+    content = getattr(latest_assistant, "content", None)
+    return isinstance(content, str) and phrase in content
+
+
+def _usable_session_confirmation(db: Session, *, session_id: UUID, user_id: UUID) -> UUID | None:
+    """Return only this owner's current private preview ID, including placed retries."""
+    from backend.app.models import ConversationSession
+
+    session = db.scalar(
+        select(ConversationSession).where(
+            ConversationSession.id == session_id,
+            ConversationSession.user_id == user_id,
+        )
+    )
+    confirmation_id = session.pending_order_confirmation_id if session is not None else None
+    if confirmation_id is None:
+        return None
+    confirmation = db.scalar(
+        select(OrderConfirmation).where(
+            OrderConfirmation.id == confirmation_id,
+            OrderConfirmation.user_id == user_id,
+        )
+    )
+    if confirmation is None:
+        return None
+    placed = db.scalar(
+        select(Order.id).where(Order.confirmation_id == confirmation_id, Order.user_id == user_id)
+    )
+    if placed is not None:
+        return confirmation_id
+    if confirmation.consumed_at is not None:
+        return None
+    expiry = confirmation.expires_at
+    if expiry.tzinfo is None:
+        expiry = expiry.replace(tzinfo=UTC)
+    return confirmation_id if expiry > datetime.now(UTC) else None
 
 
 class AgentChatRequest(BaseModel):
@@ -160,7 +210,14 @@ async def chat(
         mark_finalization_committed,
         reset_chat_diagnostics,
     )
+    from agent.order_action_context import (
+        OrderActionContext,
+        bind_order_action_context,
+        reset_order_action_context,
+    )
     diagnostic_token = bind_chat_diagnostics(ChatDiagnosticContext())
+    order_action_context = OrderActionContext()
+    order_action_token = bind_order_action_context(order_action_context)
     try:
         try:
             request_fingerprint = fingerprint_chat_request(body.message, body.session_id)
@@ -216,6 +273,10 @@ async def chat(
             # Non-sensitive availability signal for model guidance. Coordinates
             # stay in this server-owned config and are consumed only by the guard.
             "saved_delivery_location_available": saved_delivery_location_available,
+            "trusted_order_confirmation_available": False,
+            "trusted_order_placement_approved": False,
+            "trusted_high_value_preview_acknowledged": False,
+            "high_value_acknowledged": False,
         }}
         if validated_city:
             invocation_config["configurable"]["trusted_profile_city"] = validated_city
@@ -233,6 +294,8 @@ async def chat(
             state: dict[str, Any] = {"messages": []}
             session_id = None
             expected_version = None
+            pending_confirmation_id = None
+            pending_high_value_ack = False
         else:
             session = load_conversation_session(
                 db,
@@ -246,6 +309,29 @@ async def chat(
             )
             session_id = session.id
             expected_version = session.version
+            pending_confirmation_id = _usable_session_confirmation(
+                db, session_id=session.id, user_id=current_user.id
+            )
+            pending_high_value_ack = session.pending_order_high_value_ack is True
+
+        order_approval = (
+            pending_confirmation_id is not None
+            and _last_assistant_prompt_matches(state, ORDER_APPROVAL_PHRASE)
+            and explicitly_approves_order(body.message)
+        )
+        high_value_ack = (
+            pending_high_value_ack
+            and _last_assistant_prompt_matches(state, HIGH_VALUE_ACK_PHRASE)
+            and explicitly_acknowledges_high_value(body.message)
+        )
+        invocation_config["configurable"].update({
+            "trusted_order_confirmation_available": pending_confirmation_id is not None,
+            "trusted_order_placement_approved": order_approval,
+            "trusted_high_value_preview_acknowledged": high_value_ack,
+            "high_value_acknowledged": high_value_ack,
+        })
+        if pending_confirmation_id is not None:
+            invocation_config["configurable"]["trusted_order_confirmation_id"] = str(pending_confirmation_id)
 
         turn = reserve_conversation_turn(
             db,
@@ -325,7 +411,21 @@ async def chat(
                           if getattr(message, "type", None) == "ai" and isinstance(message.content, str)), None)
         if assistant is None:
             raise ValueError("assistant response missing")
+        if order_action_context.placement_order_id is not None:
+            if order_action_context.placement_status is None or order_action_context.placement_total is None:
+                raise ConversationTurnReconciliationConflict("Commerce placement response is incomplete.")
+            from decimal import Decimal, InvalidOperation
 
+            try:
+                placed_total = Decimal(order_action_context.placement_total)
+                if not placed_total.is_finite() or placed_total < 0:
+                    raise ValueError("invalid order total")
+            except (InvalidOperation, ValueError):
+                raise ConversationTurnReconciliationConflict("Commerce placement response is incomplete.") from None
+            assistant = (
+                f"Order placed successfully. Order ID: {order_action_context.placement_order_id}. "
+                f"Status: {order_action_context.placement_status}. Total: {chr(0x20b9)}{placed_total:.2f} INR."
+            )
         # Validate before any save. In particular, preview calls containing delivery
         # coordinates remain unpersistable, and a failed first turn creates no row.
         serialize_conversation_state(result, supported_cities=settings.supported_cities)
@@ -354,6 +454,30 @@ async def chat(
             pending_clarification_question=result.get("pending_clarification_question"),
             missing_required_information=result.get("missing_required_information", []),
         )
+        if order_action_context.preview_confirmation_id is not None:
+            confirmation = db.scalar(
+                select(OrderConfirmation).where(
+                    OrderConfirmation.id == order_action_context.preview_confirmation_id,
+                    OrderConfirmation.user_id == current_user.id,
+                )
+            )
+            if confirmation is None or confirmation.consumed_at is not None:
+                raise ConversationTurnReconciliationConflict(
+                    "The preview confirmation is no longer available."
+                )
+            session.pending_order_confirmation_id = confirmation.id
+            session.pending_order_high_value_ack = False
+        elif order_action_context.preview_requires_high_value_ack:
+            session.pending_order_confirmation_id = None
+            session.pending_order_high_value_ack = True
+        elif order_action_context.placement_order_id is not None:
+            # Keep the consumed confirmation as this session's authenticated
+            # placement-status recovery link. Commerce returns the existing
+            # order for this confirmation and never creates a second order.
+            session.pending_order_high_value_ack = False
+        elif order_action_context.cart_mutation_confirmed:
+            session.pending_order_confirmation_id = None
+            session.pending_order_high_value_ack = False
         # Session state and the completed response become durable in one commit.
         # A success is returned only after both have been committed.
         completed_snapshot = validate_completed_response(response.model_dump(mode="json"))
@@ -521,4 +645,5 @@ async def chat(
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                             detail="Agent service is temporarily unavailable") from None
     finally:
+        reset_order_action_context(order_action_token)
         reset_chat_diagnostics(diagnostic_token)

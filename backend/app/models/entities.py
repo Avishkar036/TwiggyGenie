@@ -322,6 +322,7 @@ class Order(TimestampMixin, Base):
         CheckConstraint("total >= 0", name="total_nonnegative"),
         CheckConstraint("currency = 'INR'", name="currency_inr"),
         Index("ix_orders_user_id_created_at", "user_id", "created_at"),
+        UniqueConstraint("confirmation_id", name="uq_orders_confirmation_id"),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
@@ -338,6 +339,9 @@ class Order(TimestampMixin, Base):
     tax: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False, default=Decimal("0.00"))
     total: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False, default=Decimal("0.00"))
     currency: Mapped[str] = mapped_column(String(3), nullable=False, default="INR", server_default="INR")
+    confirmation_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("order_confirmations.id", ondelete="RESTRICT")
+    )
 
     user: Mapped[User] = relationship(back_populates="orders")
     restaurant: Mapped[Restaurant] = relationship(back_populates="orders")
@@ -425,6 +429,10 @@ class ConversationSession(TimestampMixin, Base):
     __table_args__ = (
         CheckConstraint("version >= 1", name="version_positive"),
         CheckConstraint("execution_generation >= 0", name="execution_generation_nonnegative"),
+        UniqueConstraint(
+            "pending_order_confirmation_id",
+            name="uq_conversation_sessions_pending_order_confirmation_id",
+        ),
         # Required as the referenced key for ConversationTurn's owner/session FK.
         Index("uq_conversation_sessions_id_user_id", "id", "user_id", unique=True),
         Index("ix_conversation_sessions_user_updated_at", "user_id", "updated_at"),
@@ -440,6 +448,12 @@ class ConversationSession(TimestampMixin, Base):
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
     execution_generation: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
+    )
+    pending_order_confirmation_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("order_confirmations.id", ondelete="SET NULL")
+    )
+    pending_order_high_value_ack: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
     )
 
     user: Mapped[User] = relationship(back_populates="conversation_sessions")
