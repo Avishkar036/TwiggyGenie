@@ -7,11 +7,13 @@ natural-language food preferences and reliable catalog-backed cart and order
 flows: catalog facts, prices, authorization, previews, and placement remain
 server controlled.
 
-> **Submission status:** scripted confirmation-gated placement tests pass, but
-> a real Groq-powered placement has not been verified. The latest Groq account
-> check returned HTTP 429 (quota exhausted). Previous real-model discovery,
-> cart, and preview requests succeeded. Do not treat those results as evidence
-> of a live placed order.
+> **Submission status:** a real Groq-powered frontend flow was reported and
+> verified against the isolated PostgreSQL Phase 8 demo environment: restaurant
+> discovery, menu retrieval, cart addition and retrieval, order preview,
+> explicit customer confirmation, and placement. The synthetic order was
+> verified as `PLACED` exactly once; its confirmation was consumed. This is a
+> synthetic demonstration order, not a real restaurant order or fulfillment.
+> Scripted confirmation and idempotency tests also pass.
 
 ## Architecture
 
@@ -133,7 +135,12 @@ boundaries; do not infer broader enforcement from the chat flow.
    placement-status recovery where available.
 
 No payment is taken and no external delivery is arranged. Scripted tests verify
-placement and duplicate prevention. Real Groq-powered placement is unverified.
+placement and duplicate prevention. The reported live run also completed one
+real Groq-powered placement against the isolated synthetic PostgreSQL demo
+catalog. It verified one `PLACED` synthetic order for D9002 × 2 at ₹165 each,
+with ₹0 delivery fee, ₹0 tax, and ₹330 total; the associated confirmation was
+consumed. The live result is specific to that isolated demonstration and does
+not establish availability, price, or fulfillment for real restaurants.
 
 ## Windows PowerShell quick start
 
@@ -300,10 +307,12 @@ evidence notes.
 
 ## Known limitations
 
-- Groq quota was exhausted at the latest live check (HTTP 429). Do not make
-  repeated live requests until quota/provider availability is confirmed.
-- Live Groq-powered order placement has not been verified. Scripted
-  confirmation-gated placement tests pass; real placement must not be claimed.
+- The successful live Groq run is a point-in-time demonstration. Provider
+  quota, credentials, and service availability can change; do not make repeated
+  requests after an uncertain turn.
+- Live verification covered the isolated synthetic PostgreSQL demo database.
+  It is not production deployment or real-world restaurant/fulfillment
+  verification.
 - The Phase 8 PostgreSQL demo database and earlier user data are separate from
   the test fixtures. Do not reuse, reset, or migrate them during a fresh demo
   setup without authorization and a verified backup.

@@ -20,10 +20,9 @@
    Commerce-calculated preview. Do not claim a live result unless it appears in
    the actual run.
 5. **Explain placement safety (45 seconds).** A preview is not an order. A
-   separate exact authenticated approval is required for placement. Summarize
-   scripted-test evidence and say explicitly that real Groq-powered placement
-   remains unverified. Do not place a live order as part of this submission
-   walkthrough.
+   separate exact authenticated approval is required for placement. Show the
+   previously verified synthetic PostgreSQL demo result described below. Do
+   not place another order during this walkthrough.
 
 ## Example prompts
 
@@ -46,13 +45,23 @@ coordinates.
 
 ## Confirmation-gated placement evidence
 
+The user verified a real Groq-powered frontend flow against the isolated
+PostgreSQL database `twiggy_genie_phase8_demo`: discovery, menu retrieval,
+adding D9002 × 2, cart retrieval, preview, explicit customer confirmation, and
+placement. Database verification showed exactly one matching synthetic order
+with status `PLACED`, D9002 quantity 2, unit price ₹165, ₹0 delivery fee, ₹0
+tax, and ₹330 total. The associated one-use confirmation was linked and
+consumed. This was one controlled synthetic demonstration order; it does not
+represent a real restaurant order, payment, or delivery. The order identifier
+and customer-specific details are intentionally omitted here.
+
 Automated placement coverage is scripted and isolated. It verifies that an
 explicit current-turn approval for a valid one-use preview can create exactly
 one order, that duplicate confirmation does not create a second order, that
 Commerce consumes the confirmation and checks the cart snapshot, and that
-authenticated placement status can be used for recovery. The current test
-suite does **not** prove a real Groq-powered placement. Do not report a live
-order as placed.
+authenticated placement status can be used for recovery. The live result above
+is separate evidence from those scripted tests. Do not repeat placement for
+this demonstration.
 
 Example focused verification command from the repository root:
 
@@ -73,10 +82,11 @@ skipped tests are not evidence of a PostgreSQL pass.
   are not automatically deleted.
 - Frontend Demo discovery/menu/cart data is fictional. Live catalog/menu/cart
   panel integration is unavailable.
-- Latest live Groq check returned HTTP 429 due to exhausted quota. A real
-  model demonstration is blocked until provider quota is available.
-- No real Groq-powered placement has been verified. No live confirmation or
-  placement should be attempted as part of this demo guide.
+- The successful live run is point-in-time evidence from the isolated
+  synthetic PostgreSQL demo database. Provider quota and service availability
+  may change.
+- Do not retry an uncertain operation or place another order as part of this
+  guide. A live placed order was verified once as described above.
 
 ## Suggested screenshots
 
@@ -89,3 +99,6 @@ skipped tests are not evidence of a PostgreSQL pass.
 6. A preview response with no private coordinates or confirmation credential.
 7. Test output showing scripted placement coverage, with its scripted nature
    stated in the caption.
+8. If a screenshot of the completed live synthetic order is used, redact the
+   order identifier and any customer-specific information; label it as
+   synthetic demo data.
