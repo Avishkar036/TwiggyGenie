@@ -3,6 +3,8 @@ import { ChatComposer } from './components/ChatComposer'
 import { ChatMessage } from './components/ChatMessage'
 import { ChatModeSelector } from './components/ChatModeSelector'
 import { RestaurantDiscovery } from './components/RestaurantDiscovery'
+import { LiveCartPanel } from './components/LiveCartPanel'
+import { ToolActivityPanel } from './components/ToolActivityPanel'
 import { Header } from './components/Header'
 import { Sidebar } from './components/Sidebar'
 import { WelcomeScreen } from './components/WelcomeScreen'
@@ -10,6 +12,7 @@ import { createChatApiClient, ChatApiError, type PendingChatTurn } from './servi
 import { createDemoReply } from './services/demoReply'
 import type { ChatEntry, ChatMode } from './types/chat'
 import type { ChatResponse } from './services/chatApi'
+import type { ChatToolEvent } from './services/chatApi'
 import type { DevelopmentIdentity } from './components/DevelopmentAuthPanel'
 import './App.css'
 
@@ -56,6 +59,8 @@ function App() {
   const [requiresNewIdentity, setRequiresNewIdentity] = useState(false)
   const [retryTurn, setRetryTurn] = useState<PendingChatTurn | null>(null)
   const [retryAllowed, setRetryAllowed] = useState(false)
+  const [liveToolEvents, setLiveToolEvents] = useState<ChatToolEvent[]>([])
+  const [cartRefreshKey, setCartRefreshKey] = useState(0)
   const listEndRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const sendingRef = useRef(false)
@@ -85,9 +90,11 @@ function App() {
     setRetryTurn(null)
     setRetryAllowed(false)
     setRequiresNewIdentity(false)
+    setLiveToolEvents([])
     completedTurnKeys.current.clear()
     setLiveError(identity ? '' : 'Live mode needs an authenticated demo session. Sign in from Demo access.')
   }, [])
+  const expireLiveIdentity = useCallback(() => changeIdentity(null), [changeIdentity])
 
   useEffect(() => {
     if (!liveIdentity || isLoading) return
@@ -107,6 +114,7 @@ function App() {
       if (!completedTurnKeys.current.has(turn.idempotencyKey)) {
         completedTurnKeys.current.add(turn.idempotencyKey)
         setLiveMessages((current) => appendAssistantOnce(current, turn.idempotencyKey, result))
+        setLiveToolEvents((current) => [...current, ...result.tool_events].slice(-32))
       }
       liveBlockedRef.current = false
       setRetryTurn(null)
@@ -130,6 +138,9 @@ function App() {
     } finally {
       sendingRef.current = false
       setLiveLoading(false)
+      // Reconcile server cart state after both success and an ambiguous chat
+      // failure. This is a read only GET and never repeats the chat mutation.
+      setCartRefreshKey((current) => current + 1)
     }
   }, [chatApi])
 
@@ -177,6 +188,7 @@ function App() {
       setLiveSessionId(null)
       setRetryTurn(null)
       setRetryAllowed(false)
+      setLiveToolEvents([])
       liveBlockedRef.current = requiresNewIdentity
       setLiveError(requiresNewIdentity ? 'Sign in with a fresh restricted demo session before sending again.' : '')
       completedTurnKeys.current.clear()
@@ -209,7 +221,8 @@ function App() {
       <main className="workspace" id="main" tabIndex={-1}>
         <Header onNewChat={startNewChat} disabled={isLoading} identity={liveIdentity} onIdentityChange={changeIdentity} />
 
-        <section className="chat-page" aria-label="Twiggy Genie chat">
+        <section className={`chat-page${mode === 'live' ? ' chat-page--live' : ''}`} aria-label="Twiggy Genie chat">
+          <div className="chat-main">
           <div className="chat-heading">
             <div>
               <p className="eyebrow">YOUR FOOD COMPANION</p>
@@ -274,12 +287,32 @@ function App() {
                 ) : retryTurn ? (
                   'Resolve the previous turn with its same-key retry or start a new chat.'
                 ) : (
-                  'Live mode uses the authenticated chat API. Placement, cancellation, and tracking are unavailable.'
+                  'Live mode uses authenticated Commerce data. Order placement still requires explicit customer confirmation.'
                 )}
               </p>
             </div>
           </div>
           <RestaurantDiscovery mode={mode} />
+          </div>
+          {mode === 'live' && (
+            <div className="live-side-panel">
+              {liveIdentity ? (
+                <LiveCartPanel
+                  key={liveIdentity.token}
+                  token={liveIdentity.token}
+                  refreshKey={cartRefreshKey}
+                  onAuthExpired={expireLiveIdentity}
+                />
+              ) : (
+                <aside className="live-cart live-cart--signed-out" aria-labelledby="live-cart-title">
+                  <p className="live-cart__eyebrow">AUTHENTICATED COMMERCE DATA</p>
+                  <h2 id="live-cart-title">Live cart</h2>
+                  <p>Sign in with restricted Demo access to view an authenticated cart.</p>
+                </aside>
+              )}
+              <ToolActivityPanel events={liveToolEvents} />
+            </div>
+          )}
         </section>
       </main>
     </div>

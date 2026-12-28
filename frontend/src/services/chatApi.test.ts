@@ -9,6 +9,7 @@ const response = {
   conversation_stage: 'DISCOVERY',
   pending_clarification_question: null,
   missing_required_information: [],
+  tool_events: [],
 }
 
 describe('chat API boundary', () => {
@@ -46,6 +47,11 @@ describe('chat API boundary', () => {
     expect(() => validateChatRequest({ message: 'hello', session_id: 'not-a-uuid' })).toThrowError(ChatApiError)
     expect(() => validateChatResponse({ ...response, assistant_message: 4 })).toThrowError(ChatApiError)
     expect(() => validateChatResponse({ ...response, user_id: 'private' })).toThrowError(ChatApiError)
+    const legacyResponse = { ...response }
+    delete (legacyResponse as Partial<typeof legacyResponse>).tool_events
+    expect(validateChatResponse(legacyResponse).tool_events).toEqual([])
+    expect(() => validateChatResponse({ ...response, tool_events: [{ tool_name: 'cancel_order', state: 'succeeded', arguments: 'private' }] })).toThrowError(ChatApiError)
+    expect(() => validateChatResponse({ ...response, tool_events: [{ tool_name: 'unknown-tool', state: 'succeeded' }] })).toThrowError(ChatApiError)
   })
 
   it('uses safe status-specific errors without automatic retries', async () => {
