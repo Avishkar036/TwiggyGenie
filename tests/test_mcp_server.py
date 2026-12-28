@@ -82,6 +82,99 @@ def test_mcp_rejects_malformed_public_key_configuration_safely(monkeypatch):
         MCPSettings.from_environment()
 
 
+@pytest.mark.parametrize(
+    "configured_hosts,expected",
+    [
+        ('["twiggy-genie-mcp-xnzc.onrender.com"]', "twiggy-genie-mcp-xnzc.onrender.com"),
+        ('["local-mcp.test"]', "local-mcp.test"),
+    ],
+)
+def test_mcp_allowed_hosts_include_configured_exact_names(monkeypatch, configured_hosts, expected):
+    monkeypatch.setenv("MCP_ALLOWED_HOSTS", configured_hosts)
+    settings = MCPSettings.from_environment()
+    assert expected in settings.allowed_hosts
+    assert "attacker.example" not in settings.allowed_hosts
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "not-json",
+        "{}",
+        "[]",
+        '["*"]',
+        '["https://mcp.example"]',
+        '["mcp.example/path"]',
+        '["user@mcp.example"]',
+        '["mcp.example:invalid"]',
+        '["bad host.example"]',
+    ],
+)
+def test_mcp_allowed_hosts_reject_malformed_or_wildcard_configuration(monkeypatch, raw):
+    monkeypatch.setenv("MCP_ALLOWED_HOSTS", raw)
+    with pytest.raises(ValueError, match="MCP_ALLOWED_HOSTS"):
+        MCPSettings.from_environment()
+
+
+async def _host_validation_response(host: str, monkeypatch, *, configured_hosts=None):
+    if configured_hosts is not None:
+        monkeypatch.setenv("MCP_ALLOWED_HOSTS", json.dumps(configured_hosts))
+    else:
+        monkeypatch.delenv("MCP_ALLOWED_HOSTS", raising=False)
+    test_app = create_app()
+    transport = httpx2.ASGITransport(app=test_app)
+    base_host = host if ":" not in host or host.rsplit(":", 1)[-1].isdigit() else "unused.test"
+    async with test_app.router.lifespan_context(test_app):
+        async with httpx2.AsyncClient(
+            transport=transport,
+            base_url=f"http://{base_host}",
+        ) as client:
+            headers = {"host": host} if base_host != host else None
+            return await client.get("/mcp", headers=headers)
+
+
+@pytest.mark.anyio
+async def test_mcp_accepts_exact_configured_render_and_local_hosts(monkeypatch):
+    render_response = await _host_validation_response(
+        "twiggy-genie-mcp-xnzc.onrender.com",
+        monkeypatch,
+        configured_hosts=["twiggy-genie-mcp-xnzc.onrender.com"],
+    )
+    local_response = await _host_validation_response("127.0.0.1:8001", monkeypatch)
+    test_response = await _host_validation_response(
+        "local-mcp.test",
+        monkeypatch,
+        configured_hosts=["local-mcp.test"],
+    )
+
+    assert render_response.status_code != 421
+    assert local_response.status_code != 421
+    assert test_response.status_code != 421
+
+
+@pytest.mark.anyio
+async def test_mcp_rejects_unknown_and_malformed_host_headers(monkeypatch):
+    unknown = await _host_validation_response(
+        "attacker.example",
+        monkeypatch,
+        configured_hosts=["twiggy-genie-mcp-xnzc.onrender.com"],
+    )
+    suffix_attack = await _host_validation_response(
+        "twiggy-genie-mcp-xnzc.onrender.com.attacker.example",
+        monkeypatch,
+        configured_hosts=["twiggy-genie-mcp-xnzc.onrender.com"],
+    )
+    malformed_port = await _host_validation_response(
+        "twiggy-genie-mcp-xnzc.onrender.com:invalid",
+        monkeypatch,
+        configured_hosts=["twiggy-genie-mcp-xnzc.onrender.com"],
+    )
+
+    assert unknown.status_code == 421
+    assert suffix_attack.status_code == 421
+    assert malformed_port.status_code == 421
+
+
 @pytest.mark.anyio
 async def test_health_is_public_and_returns_ok() -> None:
     transport = httpx2.ASGITransport(app=app)

@@ -7,6 +7,7 @@ from uuid import UUID
 import httpx2
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -584,9 +585,15 @@ def create_app():
         """Public process health endpoint; no authentication is required."""
         return JSONResponse({"status": "ok"})
 
+    settings = Settings.from_environment()
+    transport_security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=list(settings.allowed_hosts),
+    )
     return mcp_server.streamable_http_app(
         streamable_http_path="/mcp",
         stateless_http=True,
+        transport_security=transport_security,
     )
 
 

@@ -82,6 +82,7 @@ Set only these grant/service values on MCP:
 | `EXECUTION_GRANT_PUBLIC_KEYS` | Same public PEM registry as FastAPI, never private keys |
 | `EXECUTION_GRANT_LIFETIME_SECONDS` | Match FastAPI (normally `120`) |
 | `EXECUTION_GRANT_RETIRED_AT` | Same rotation metadata when a retired key exists |
+| `MCP_ALLOWED_HOSTS` | JSON array of exact trusted MCP hostnames; set to `["twiggy-genie-mcp-xnzc.onrender.com"]` for the current Render service |
 
 Do not configure `DATABASE_URL`, `JWT_SECRET_KEY`, `GROQ_API_KEY`, or
 `EXECUTION_GRANT_PRIVATE_KEY` on MCP. Chat forwards the customer bearer and
@@ -90,6 +91,12 @@ key registry. If you choose private networking instead of public HTTPS, copy
 the actual internal hostname from Connect → Internal; do not guess it. For a
 Render Private Service, set `PORT=10000` explicitly if that service type does
 not inject the web-service `PORT` variable.
+
+`MCP_ALLOWED_HOSTS` is server configuration, never derived from request
+headers. Configured entries must be exact DNS hostnames (optionally with a
+numeric port); wildcard entries and URL components are rejected. DNS-rebinding
+protection and Origin validation remain enabled. Local loopback and repository
+test hosts remain in the built-in allowlist.
 
 ## Vercel frontend
 

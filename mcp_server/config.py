@@ -7,6 +7,15 @@ from typing import Any
 from urllib.parse import urlsplit
 
 
+_LOCAL_ALLOWED_HOSTS = (
+    "127.0.0.1:*",
+    "localhost:*",
+    "[::1]:*",
+    "mcp.test:*",
+    "testserver",
+)
+
+
 @dataclass(frozen=True)
 class Settings:
     """Runtime configuration with public grant keys but no signing/user secrets."""
@@ -18,6 +27,7 @@ class Settings:
     execution_grant_public_keys: dict[str, str]
     execution_grant_retired_at: dict[str, int]
     execution_grant_lifetime_seconds: int
+    allowed_hosts: tuple[str, ...]
 
     @staticmethod
     def _json_mapping(env_name: str) -> dict[str, Any]:
@@ -31,6 +41,61 @@ class Settings:
         if not isinstance(value, dict):
             raise ValueError(f"{env_name} must be a JSON object")
         return value
+
+    @staticmethod
+    def _allowed_hosts_from_environment() -> tuple[str, ...]:
+        """Return local defaults plus strictly validated, exact configured hosts."""
+        raw = os.getenv("MCP_ALLOWED_HOSTS")
+        if raw is None or not raw:
+            return _LOCAL_ALLOWED_HOSTS
+        try:
+            configured = json.loads(raw)
+        except (TypeError, ValueError):
+            raise ValueError("MCP_ALLOWED_HOSTS must be a JSON array of hostnames") from None
+        if not isinstance(configured, list) or not configured:
+            raise ValueError("MCP_ALLOWED_HOSTS must be a non-empty JSON array of hostnames")
+
+        validated: list[str] = list(_LOCAL_ALLOWED_HOSTS)
+        for entry in configured:
+            if not isinstance(entry, str) or not entry or entry != entry.strip():
+                raise ValueError("MCP_ALLOWED_HOSTS contains an invalid hostname")
+            # Configured deployment entries are exact DNS names, optionally with
+            # an explicit numeric port. Wildcards and URL components are forbidden.
+            try:
+                parsed = urlsplit(f"//{entry}")
+                hostname = parsed.hostname
+                port = parsed.port
+            except ValueError:
+                raise ValueError("MCP_ALLOWED_HOSTS contains an invalid hostname") from None
+            if (
+                hostname is None
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path
+                or parsed.query
+                or parsed.fragment
+                or "*" in entry
+                or any(char.isspace() for char in entry)
+            ):
+                raise ValueError("MCP_ALLOWED_HOSTS contains an invalid hostname")
+            try:
+                ascii_host = hostname.encode("idna").decode("ascii").lower()
+            except UnicodeError:
+                raise ValueError("MCP_ALLOWED_HOSTS contains an invalid hostname") from None
+            labels = ascii_host.split(".")
+            if any(
+                not label
+                or len(label) > 63
+                or label[0] == "-"
+                or label[-1] == "-"
+                or any(not (char.isascii() and (char.isalnum() or char == "-")) for char in label)
+                for label in labels
+            ) or len(ascii_host) > 253:
+                raise ValueError("MCP_ALLOWED_HOSTS contains an invalid hostname")
+            canonical = ascii_host if port is None else f"{ascii_host}:{port}"
+            if canonical not in validated:
+                validated.append(canonical)
+        return tuple(validated)
 
     @classmethod
     def from_environment(cls) -> "Settings":
@@ -73,5 +138,6 @@ class Settings:
             execution_grant_public_keys=public_keys,
             execution_grant_retired_at=retired_at,
             execution_grant_lifetime_seconds=lifetime,
+            allowed_hosts=cls._allowed_hosts_from_environment(),
         )
 
