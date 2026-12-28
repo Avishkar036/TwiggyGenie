@@ -302,4 +302,3 @@ def test_provider_failure_classification_is_limited_to_unavailability():
     assert _is_model_availability_failure(APITimeoutError())
     assert not _is_model_availability_failure(FakeProviderBadRequest())
     assert not _is_model_availability_failure(ValueError("invalid request"))
-
