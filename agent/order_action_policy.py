@@ -22,7 +22,9 @@ _ORDER_APPROVALS = frozenset({
 _HIGH_VALUE_ACKS = frozenset({_normalized_phrase(HIGH_VALUE_ACK_PHRASE)})
 _EXPLICIT_ORDER_ACTION = re.compile(
     r"^\s*(?:please\s+)?(?P<action>track|cancel)\s+(?:(?:my|the)\s+)?order"
-    r"(?:\s+(?P<reference>\S+))?\s*[.!?]?\s*$",
+    r"(?:\s+(?P<reference>\S+))?"
+    r"(?:[.!?]?\s+(?:and\s+)?(?:show|tell)(?:\s+me)?\s+(?:its|the)\s+(?:current\s+)?status)?"
+    r"\s*[.!?]?\s*$",
     re.IGNORECASE,
 )
 

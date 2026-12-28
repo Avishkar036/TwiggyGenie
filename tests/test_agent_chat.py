@@ -154,12 +154,21 @@ def test_chat_derives_order_action_only_from_exact_current_customer_turn(chat_co
     monkeypatch.setattr(agent_chat, "create_agent_graph", lambda: ActionConfigGraph())
     first = client.post(
         "/api/agent/chat",
-        json={"message": f"Track my order {order_id.upper()}"},
+        json={"message": f"Track my order {order_id.upper()}. and show its current status."},
         headers={"Authorization": f"Bearer {token}"},
     )
     assert first.status_code == 200
     assert captured_configs[0]["trusted_order_action_kind"] == "track_order"
     assert captured_configs[0]["trusted_order_action_id"] == order_id
+
+    second = client.post(
+        "/api/agent/chat",
+        json={"message": f"Track order {order_id}", "session_id": first.json()["session_id"]},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert second.status_code == 200
+    assert captured_configs[1]["trusted_order_action_kind"] == "track_order"
+    assert captured_configs[1]["trusted_order_action_id"] == order_id
 
     quoted = client.post(
         "/api/agent/chat",
@@ -170,8 +179,13 @@ def test_chat_derives_order_action_only_from_exact_current_customer_turn(chat_co
         headers={"Authorization": f"Bearer {token}"},
     )
     assert quoted.status_code == 200
-    assert "trusted_order_action_kind" not in captured_configs[1]
-    assert "trusted_order_action_id" not in captured_configs[1]
+    assert "trusted_order_action_kind" not in captured_configs[2]
+    assert "trusted_order_action_id" not in captured_configs[2]
+    with _factory() as db:
+        turns = db.scalars(select(ConversationTurn).where(ConversationTurn.user_id == _user_id)).all()
+        assert len(turns) == 3
+        assert all(turn.status == "COMPLETED" for turn in turns)
+        assert db.scalar(select(func.count()).select_from(ConversationSessionTurnClaim)) == 0
 
 
 @pytest.mark.parametrize("invalid_body,sentinel", [

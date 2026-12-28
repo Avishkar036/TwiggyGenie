@@ -45,6 +45,8 @@ def test_graph_binds_exact_explicit_chat_tool_allowlist():
     [
         ("Track my order 1F06EBAE-0FA6-45CA-8F82-AEA5E446C577.",
          ("track", "1f06ebae-0fa6-45ca-8f82-aea5e446c577")),
+        ("Track my order 8f29324d-a14c-484d-907d-f047742621d6. and show its current status.",
+         ("track", "8f29324d-a14c-484d-907d-f047742621d6")),
         ("Cancel order 1f06ebae-0fa6-45ca-8f82-aea5e446c577",
          ("cancel", "1f06ebae-0fa6-45ca-8f82-aea5e446c577")),
         ("Track my order", ("track", None)),
