@@ -53,6 +53,10 @@ state, and durable execution fencing.
 - Responsive React chat with separate scripted Demo mode and authenticated
   Live mode. Restaurant discovery, menus, and cart in the frontend Demo panel
   are fictional; Live catalog/menu/cart panels are not integrated.
+- A bounded deterministic restaurant-search fallback for clear, supported,
+  read-only requests when Groq is rate-limited or temporarily unavailable. It
+  uses the authenticated Commerce-backed MCP tool, labels its source, and does
+  not perform menu, cart, preview, placement, tracking, or cancellation actions.
 - A small checked-in synthetic catalog used only when explicitly selected for
   local setup or tests.
 
@@ -97,6 +101,18 @@ cart addition/view, order preview, and the guarded placement tool. Chat
 cancellation and tracking tools are excluded. This does not mean every
 standalone Commerce mutation route is grant-protected. Payment and external
 fulfillment are not implemented.
+
+If the first Groq call is rate-limited, times out, or receives a provider
+server error, Live chat can use a small deterministic fallback for an
+unambiguous restaurant listing in a supported city (optionally asking for
+vegetarian availability). It also grounds a canonical listing request if the
+model replies without retrieving catalog data. The fallback runs the existing
+authenticated `search_restaurants` MCP tool and labels its response as
+deterministic catalog data. Ambiguous requests, unsupported
+dietary/allergen/budget filters, and requests mentioning state-changing actions
+do not use fallback. MCP or Commerce failures are reported as unverified
+catalog results, never as an empty result set. The fallback does not use
+fabricated model output.
 
 ## Authentication and security
 

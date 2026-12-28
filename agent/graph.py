@@ -15,6 +15,7 @@ from langgraph.prebuilt import ToolNode, tools_condition
 
 from agent.model import get_chat_model
 from agent.chat_diagnostics import emit_chat_stage
+from agent.discovery_fallback import analyze_restaurant_discovery, format_restaurant_results
 from agent.order_action_policy import HIGH_VALUE_ACK_PHRASE, ORDER_APPROVAL_PHRASE
 from agent.tools import AGENT_TOOLS
 
@@ -278,6 +279,111 @@ def _supported_cities(config: RunnableConfig) -> tuple[str, ...]:
     return cities
 
 
+def _is_model_availability_failure(error: BaseException) -> bool:
+    """Recognize provider throttling, transient server errors, and transport timeouts."""
+    module = type(error).__module__.split(".", 1)[0]
+    if module not in {"groq", "langchain_groq"}:
+        return False
+    if type(error).__name__ in {"APIConnectionError", "APITimeoutError"}:
+        return True
+    status_code = getattr(error, "status_code", None)
+    if type(status_code) is int:
+        return status_code == 429 or 500 <= status_code <= 599
+    return False
+
+
+async def _run_deterministic_discovery_fallback(
+    state: dict[str, Any],
+    config: RunnableConfig,
+    *,
+    reason: Literal["groq_unavailable", "model_no_catalog"],
+    allow_clarification: bool,
+) -> dict[str, Any] | None:
+    """Run one authenticated, read-only search only for a strictly parsed query."""
+    configurable = config.get("configurable", {})
+    configurable = configurable if isinstance(configurable, dict) else {}
+    latest_user_message = next(
+        (message.content for message in reversed(state.get("messages", []))
+         if getattr(message, "type", None) == "human" and isinstance(message.content, str)),
+        "",
+    )
+    decision = analyze_restaurant_discovery(
+        latest_user_message,
+        supported_cities=_supported_cities(config),
+        profile_diet=configurable.get("trusted_profile_diet"),
+        profile_allergens=configurable.get("trusted_profile_allergens", ()),
+        profile_budget=configurable.get("trusted_profile_budget"),
+    )
+    if not decision.handled or (decision.clarification is not None and not allow_clarification):
+        return None
+
+    emit_chat_stage("deterministic_discovery_fallback")
+    if decision.clarification is not None:
+        return {
+            "messages": [AIMessage(content=decision.clarification)],
+            "missing_required_information": ["clear supported restaurant search"],
+            "pending_clarification_question": decision.clarification,
+            "conversation_stage": "clarification",
+        }
+
+    from agent.tools.restaurants import RestaurantSearchError, search_restaurants
+
+    search_args: dict[str, Any] = {"city": decision.city, "skip": 0, "limit": 20}
+    if decision.veg_available is not None:
+        search_args["veg_available"] = decision.veg_available
+    try:
+        restaurants = await search_restaurants.ainvoke(search_args, config=config)
+    except RestaurantSearchError:
+        # Do not turn an upstream outage or invalid response into an empty set.
+        emit_chat_stage("deterministic_discovery_catalog_unavailable")
+        source = (
+            "Groq is temporarily unavailable"
+            if reason == "groq_unavailable"
+            else "the AI response did not include catalog results"
+        )
+        return {
+            "messages": [AIMessage(content=(
+                f"{source}, and the authenticated catalog search could not be verified. "
+                "No restaurant listings are being shown. Please try again later."
+            ))],
+            "missing_required_information": [],
+            "pending_clarification_question": None,
+            "conversation_stage": "responding",
+        }
+
+    tool_call_id = str(uuid4())
+    tool_arguments = {
+        key: value for key, value in search_args.items() if key not in {"skip", "limit"}
+    }
+    tool_call = AIMessage(content="", tool_calls=[{
+        "type": "tool_call",
+        "id": tool_call_id,
+        "name": "search_restaurants",
+        "args": tool_arguments,
+    }])
+    tool_result = ToolMessage(
+        content=json.dumps(restaurants, separators=(",", ":"), ensure_ascii=False),
+        tool_call_id=tool_call_id,
+        name="search_restaurants",
+    )
+    summary = format_restaurant_results(
+        restaurants,
+        city=decision.city or "",
+        veg_available=decision.veg_available,
+        reason=reason,
+    )
+    details = dict(state.get("known_request_details", {}))
+    details["city"] = decision.city
+    return {
+        "messages": [tool_call, tool_result, AIMessage(content=summary)],
+        "known_request_details": details,
+        "current_user_intent": "search_restaurants",
+        "missing_required_information": [],
+        "pending_clarification_question": None,
+        "conversation_stage": "responding",
+    }
+
+
 def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
     """Compile an in-memory graph.
 
@@ -490,7 +596,20 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
         messages[0].content = f"{messages[0].content}\n{order_guidance}"
         # Do not forward caller config: metadata, callbacks, tags, nested values,
         # and configurable fields are all excluded from the model invocation.
-        response = await bound_model.ainvoke(messages)
+        try:
+            response = await bound_model.ainvoke(messages)
+        except Exception as exc:
+            # Only the first model call for a turn can be replaced by the
+            # bounded read-only path. A continuation failure after a tool call
+            # remains uncertain and is never replayed here.
+            if model_call_count != 1 or not _is_model_availability_failure(exc):
+                raise
+            fallback = await _run_deterministic_discovery_fallback(
+                state, config, reason="groq_unavailable", allow_clarification=True
+            )
+            if fallback is None:
+                raise
+            return fallback
         details = dict(state.get("known_request_details", {}))
         if resolved_city:
             details["city"] = resolved_city
@@ -516,6 +635,14 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
                 "pending_clarification_question": None,
                 "conversation_stage": "tool_use",
             }
+        if model_call_count == 1:
+            # A canonical read-only search that the model answered without
+            # retrieving catalog data is also safe to ground deterministically.
+            fallback = await _run_deterministic_discovery_fallback(
+                state, config, reason="model_no_catalog", allow_clarification=False
+            )
+            if fallback is not None:
+                return fallback
         question = response.content.strip() if isinstance(response.content, str) else ""
         if question.endswith("?"):
             return {"messages": [response], "known_request_details": details,

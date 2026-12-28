@@ -459,6 +459,25 @@ retrieval, cart operations, order preview, and confirmation-gated order
 placement. cancel_order and track_order remain excluded from chat; operator
 reconciliation is internal-only.
 
+When the first Groq call in a turn fails with provider throttling (HTTP 429), a
+provider server error, or a provider connection/timeout error, the graph may
+run a bounded deterministic fallback for a narrowly parsed read-only restaurant
+listing in a supported city. It also uses that fallback when the first model
+response to a canonical listing request contains no catalog retrieval. It
+calls the existing `search_restaurants` agent tool, so the request still
+traverses the authenticated MCP and Commerce boundaries and uses catalog
+records as the only source of listing details. The assistant labels these
+results as deterministic fallback output. The parser uses only the current
+customer turn and supports city plus vegetarian availability; unsupported or
+ambiguous filters receive clarification. Requests that mention menu, cart,
+order, placement, payment, tracking, or cancellation never enter fallback.
+Saved allergy, budget, Jain, or eggetarian constraints that the restaurant-list
+endpoint cannot enforce also prevent a result list. MCP/Commerce failures are
+reported as unverified, not as “no matches.” This path does not call an LLM,
+does not synthesize catalog facts, and cannot invoke any state-changing tool.
+It is limited to the first model call; a later model continuation failure keeps
+the existing conservative turn failure behavior.
+
 ### Phase 6C.1 restaurant discovery UI
 
 The React app includes a collapsible restaurant discovery panel. In Demo mode

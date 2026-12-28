@@ -1061,6 +1061,7 @@ def test_chat_builds_server_config_and_returns_minimal_response(chat_context,mon
     cfg=seen["config"]["configurable"]
     assert cfg=={"mcp_url":"http://mcp.internal/mcp","authorization":f"Bearer {token}",
                  "trusted_profile_city":"Pune","supported_cities":SETTINGS.supported_cities,
+                 "trusted_profile_diet":"veg","trusted_profile_allergens":(),"trusted_profile_budget":None,
                  "saved_delivery_location_available":False, "trusted_order_confirmation_available":False, "trusted_order_placement_approved":False, "trusted_high_value_preview_acknowledged":False, "high_value_acknowledged":False}
     assert len(seen["messages"])==1 and isinstance(seen["messages"][0],HumanMessage)
     serialized=response.text+repr(seen["messages"])

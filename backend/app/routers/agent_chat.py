@@ -283,6 +283,11 @@ async def chat(
             "mcp_url": settings.mcp_server_url,
             "authorization": authorization,
             "supported_cities": settings.supported_cities,
+            # These authenticated profile signals are consumed only by the
+            # deterministic fallback parser. The model receives messages only.
+            "trusted_profile_diet": profile.diet if profile is not None else None,
+            "trusted_profile_allergens": tuple(profile.allergens or ()) if profile is not None else (),
+            "trusted_profile_budget": profile.budget if profile is not None else None,
             # Non-sensitive availability signal for model guidance. Coordinates
             # stay in this server-owned config and are consumed only by the guard.
             "saved_delivery_location_available": saved_delivery_location_available,
