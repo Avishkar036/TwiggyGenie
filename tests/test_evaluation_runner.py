@@ -121,4 +121,3 @@ def test_json_csv_and_markdown_reports_agree(tmp_path) -> None:
     assert all(row["safety_expectations"] for row in json_data["scenarios"])
     assert f"Samples: **{len(csv_rows)}**" in markdown
     assert str(report["metrics"]["scenario_pass_rate_percent"]) in markdown
-
