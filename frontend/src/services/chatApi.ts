@@ -9,6 +9,12 @@ export interface ChatResponse {
   conversation_stage: string | null
   pending_clarification_question: string | null
   missing_required_information: string[]
+  tool_events: ChatToolEvent[]
+}
+
+export interface ChatToolEvent {
+  tool_name: 'search_restaurants' | 'get_menu' | 'add_to_cart' | 'view_cart' | 'preview_order' | 'place_order' | 'track_order' | 'cancel_order'
+  state: 'succeeded' | 'failed' | 'uncertain'
 }
 
 export type ChatApiErrorCode =
@@ -47,7 +53,7 @@ export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promis
 
 export function apiEndpoint(
   baseUrl: string,
-  path: '/api/agent/chat' | '/api/eval/token' | '/api/auth/demo-login' | '/api/profile/delivery-location',
+  path: '/api/agent/chat' | '/api/eval/token' | '/api/auth/demo-login' | '/api/profile/delivery-location' | '/api/cart/panel',
 ): URL {
   try {
     const base = new URL(baseUrl)
@@ -73,20 +79,30 @@ export function validateChatRequest(request: ChatRequest): ChatRequest {
 export function validateChatResponse(value: unknown): ChatResponse {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ChatApiError('invalid_response')
   const response = value as Record<string, unknown>
-  const expectedKeys = [
+  const baseKeys = [
     'assistant_message', 'conversation_stage', 'missing_required_information',
     'pending_clarification_question', 'session_id',
   ]
-  if (Object.keys(response).sort().join('|') !== expectedKeys.sort().join('|') ||
+  const keys = Object.keys(response).sort().join('|')
+  const expectedKeys = [...baseKeys, ...(Object.hasOwn(response, 'tool_events') ? ['tool_events'] : [])]
+  if (keys !== expectedKeys.sort().join('|') ||
       typeof response.session_id !== 'string' || !UUID_PATTERN.test(response.session_id) ||
       typeof response.assistant_message !== 'string' ||
       !(response.conversation_stage === null || typeof response.conversation_stage === 'string') ||
       !(response.pending_clarification_question === null || typeof response.pending_clarification_question === 'string') ||
       !Array.isArray(response.missing_required_information) ||
-      !response.missing_required_information.every((item) => typeof item === 'string')) {
+      !response.missing_required_information.every((item) => typeof item === 'string') ||
+      (response.tool_events !== undefined && (!Array.isArray(response.tool_events) || response.tool_events.length > 12 ||
+        !response.tool_events.every((event) => {
+          if (!event || typeof event !== 'object' || Array.isArray(event)) return false
+          const item = event as Record<string, unknown>
+          return Object.keys(item).sort().join('|') === 'state|tool_name' &&
+            ['search_restaurants', 'get_menu', 'add_to_cart', 'view_cart', 'preview_order', 'place_order', 'track_order', 'cancel_order'].includes(String(item.tool_name)) &&
+            ['succeeded', 'failed', 'uncertain'].includes(String(item.state))
+        })))) {
     throw new ChatApiError('invalid_response')
   }
-  return response as unknown as ChatResponse
+  return { ...response, tool_events: (response.tool_events ?? []) as ChatToolEvent[] } as unknown as ChatResponse
 }
 
 export interface ChatApiClientOptions {

@@ -24,6 +24,7 @@ from backend.app.schemas import (
     CartQuantityUpdateRequest,
     CartResponse,
     CartValidationWarning,
+    LiveCartPanelResponse,
 )
 
 router = APIRouter(prefix="/api/cart", tags=["cart"])
@@ -199,6 +200,49 @@ def _find_owned_active_item(db: Session, user_id: UUID, item_id: UUID) -> CartIt
         .where(CartItem.id == item_id, Cart.user_id == user_id, Cart.status == "active")
     )
     return db.scalar(statement)
+
+
+@router.get("/panel", response_model=LiveCartPanelResponse)
+def get_live_cart_panel(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> LiveCartPanelResponse:
+    """Read only the authenticated user's cart for the frontend panel."""
+    cart = _active_cart(db, current_user.id)
+    if cart is None:
+        return LiveCartPanelResponse(
+            cart_id=None, restaurant_name=None, items=[], subtotal=Decimal("0.00"),
+            validation_warnings=[],
+        )
+    return LiveCartPanelResponse(
+        cart_id=cart.id,
+        restaurant_name=cart.restaurant.name if cart.restaurant is not None else None,
+        items=[
+            {
+                "id": item.id,
+                "dish_id": item.dish_id,
+                "dish_name": item.dish.name,
+                "quantity": item.quantity,
+                "unit_price": item.unit_price,
+                "line_total": item.unit_price * item.quantity,
+                "veg_type": item.dish.veg_type,
+                "jain_friendly": item.dish.jain_friendly,
+                "allergens": list(item.dish.allergens or []),
+                "spice_level": item.dish.spice_level,
+            }
+            for item in cart.items
+        ],
+        subtotal=sum((item.unit_price * item.quantity for item in cart.items), start=Decimal("0.00")),
+        validation_warnings=[
+            CartValidationWarning(
+                dish_id=item.dish.id,
+                dish_name=item.dish.name,
+                code="spice_level_unknown",
+                message="Spice level is unknown; it has not been verified as safe.",
+            )
+            for item in cart.items if item.dish.spice_level == 0
+        ],
+    )
 
 
 @router.get("", response_model=CartResponse)

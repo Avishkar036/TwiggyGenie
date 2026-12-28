@@ -191,6 +191,56 @@
   .live-error p { font-size: 9px; }
 }
 @media (max-width: 360px) { .chat-heading h1 { font-size: 20px; } .chat-heading__copy { font-size: 9px; } .demo-badge { gap: 5px; font-size: 7px; } .composer__hint { gap: 3px; font-size: 6px; } }
+
+/* Live cart and verified tool events sit beside chat on wide screens. */
+.chat-page--live { display: grid; grid-template-columns: minmax(0, 1fr) minmax(275px, 330px); align-items: start; gap: 18px; width: min(1320px, calc(100% - 48px)); }
+.chat-main { display: flex; min-width: 0; min-height: 0; flex-direction: column; }
+.live-side-panel { position: sticky; top: 18px; display: grid; min-width: 0; gap: 12px; }
+.live-cart, .tool-activity { min-width: 0; border: 1px solid #e6e8df; border-radius: 16px; background: #fff; box-shadow: 0 8px 25px rgb(54 53 43 / 5%); }
+.live-cart { padding: 16px; }
+.live-cart__header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.live-cart__eyebrow { margin: 0 0 5px; color: var(--leaf-dark); font-size: 9px; font-weight: 750; letter-spacing: .08em; }
+.live-cart h2 { margin: 0; color: #252c26; font-size: 19px; letter-spacing: -.35px; }
+.live-cart__refresh { padding: 7px 10px; border: 1px solid #dce4d8; border-radius: 9px; color: var(--leaf-dark); background: #f7faf5; font: inherit; font-size: 11px; font-weight: 650; cursor: pointer; }
+.live-cart__refresh:disabled, .live-cart__controls button:disabled { cursor: not-allowed; opacity: .5; }
+.live-cart__state, .live-cart--signed-out > p:last-child { margin: 14px 0 0; color: #697166; font-size: 12px; line-height: 1.5; }
+.live-cart__error { margin: 12px 0 0; padding: 9px 10px; border-radius: 9px; color: #923c32; background: #fff2ef; font-size: 11px; line-height: 1.5; }
+.live-cart__restaurant { margin: 14px 0 0; color: #53614e; font-size: 12px; font-weight: 700; }
+.live-cart__items { display: grid; gap: 13px; margin: 13px 0 0; padding: 0; list-style: none; }
+.live-cart__item { padding-top: 12px; border-top: 1px solid #edf0e9; }
+.live-cart__item-title { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+.live-cart__item-title strong { color: #30392f; font-size: 12px; }
+.live-cart__item-title span { color: #75806f; font-size: 9px; text-align: right; }
+.live-cart__price { margin: 7px 0; color: #5f685b; font-size: 11px; }
+.live-cart__warning { margin: 6px 0; color: #956423; font-size: 10px; line-height: 1.4; }
+.live-cart__controls { display: flex; align-items: center; gap: 7px; }
+.live-cart__controls button { min-width: 29px; height: 29px; border: 1px solid #dde5d8; border-radius: 8px; color: var(--leaf-dark); background: #f7faf5; font: inherit; font-size: 15px; cursor: pointer; }
+.live-cart__controls output { min-width: 20px; color: #30392f; font-size: 12px; text-align: center; }
+.live-cart__controls .live-cart__remove { margin-left: auto; padding: 0 9px; color: #8b5049; font-size: 10px; }
+.live-cart__subtotal { display: flex; justify-content: space-between; gap: 10px; margin: 15px 0 0; padding-top: 12px; border-top: 1px solid #e9ece5; color: #3a4337; font-size: 12px; }
+.live-cart__subtotal strong { color: var(--leaf-dark); font-size: 15px; }
+.live-cart__note { margin: 8px 0 0; color: #7b8178; font-size: 9px; line-height: 1.4; }
+.live-cart__pending { margin: 8px 0 0; color: #687560; font-size: 10px; }
+.tool-activity { overflow: hidden; }
+.tool-activity > summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 14px; color: #3b4538; font-size: 11px; font-weight: 700; cursor: pointer; }
+.tool-activity > summary span { color: #7c8578; font-size: 9px; font-weight: 500; }
+.tool-activity > p { margin: 0; padding: 0 14px 12px; color: #768071; font-size: 10px; }
+.tool-activity ol { display: grid; gap: 7px; margin: 0; padding: 0 14px 13px; list-style: none; }
+.tool-activity li { display: flex; justify-content: space-between; gap: 8px; color: #54604f; font-size: 10px; }
+.tool-activity__state { font-weight: 700; text-transform: capitalize; }
+.tool-activity__state--succeeded { color: #3c7b48; }
+.tool-activity__state--failed { color: #9d4538; }
+.tool-activity__state--uncertain { color: #a26420; }
+
+@media (max-width: 1100px) {
+  .chat-page--live { grid-template-columns: minmax(0, 1fr) 285px; width: calc(100% - 36px); gap: 12px; }
+}
+@media (max-width: 820px) {
+  .chat-page--live { display: flex; width: calc(100% - 20px); flex-direction: column; align-items: stretch; gap: 12px; }
+  .chat-page--live .chat-main { width: 100%; }
+  .live-side-panel { position: static; width: 100%; }
+  .live-cart { padding: 14px; }
+}
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; } }
 
 /* Restaurant discovery is a separate, collapsed panel so the chat stays primary. */

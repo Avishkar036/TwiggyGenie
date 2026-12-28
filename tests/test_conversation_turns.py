@@ -92,6 +92,7 @@ def _response(session_id: UUID) -> dict:
         "conversation_stage": "responding",
         "pending_clarification_question": None,
         "missing_required_information": [],
+        "tool_events": [],
     }
 
 
@@ -322,6 +323,8 @@ def test_completed_response_snapshot_is_minimal_and_validated():
         {**_response(session_id), "assistant_message": {"nested": "not text"}},
         {**_response(session_id), "conversation_stage": "unknown"},
         {**_response(session_id), "missing_required_information": [True]},
+        {**_response(session_id), "tool_events": [{"tool_name": "private_tool", "state": "succeeded"}]},
+        {**_response(session_id), "tool_events": [{"tool_name": "add_to_cart", "state": "started", "arguments": "private"}]},
     ):
         with pytest.raises(InvalidConversationTurn):
             validate_completed_response(invalid)

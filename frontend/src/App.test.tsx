@@ -13,6 +13,11 @@ const liveResponse = {
   conversation_stage: 'DISCOVERY',
   pending_clarification_question: null,
   missing_required_information: [],
+  tool_events: [],
+}
+
+const emptyLiveCart = {
+  cart_id: null, restaurant_name: null, items: [], subtotal: '0.00', validation_warnings: [],
 }
 
 describe('chat mode integration', () => {
@@ -29,6 +34,7 @@ describe('chat mode integration', () => {
       if (String(input).endsWith('/api/auth/demo-login')) {
         return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
       }
+      if (String(input).endsWith('/api/cart/panel')) return new Response(JSON.stringify(emptyLiveCart), { status: 200 })
       return new Response(JSON.stringify(liveResponse), { status: 200 })
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -150,12 +156,53 @@ describe('chat mode integration', () => {
     expect(document.activeElement).toBe(container.querySelector('textarea'))
   })
 
+  it('refreshes the authenticated Live cart after chat and shows only backend-projected tool events', async () => {
+    let cartReads = 0
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const path = String(input)
+      if (path.endsWith('/api/auth/demo-login')) {
+        return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
+      }
+      if (path.endsWith('/api/cart/panel')) {
+        cartReads += 1
+        const cart = cartReads < 2 ? emptyLiveCart : {
+          cart_id: 'cf8e9162-a43b-4f47-a82b-82a4aa482dd4', restaurant_name: 'Synthetic Sprout',
+          items: [{
+            id: 'd531b58b-48fb-4af9-8e15-237b9d9de394', dish_id: 'D9002', dish_name: 'Garden Rice Bowl',
+            quantity: 2, unit_price: '165.00', line_total: '330.00', veg_type: 'veg', jain_friendly: true,
+            allergens: [], spice_level: 1,
+          }], subtotal: '330.00', validation_warnings: [],
+        }
+        return new Response(JSON.stringify(cart), { status: 200 })
+      }
+      return new Response(JSON.stringify({
+        ...liveResponse,
+        tool_events: [{ tool_name: 'add_to_cart', state: 'succeeded' }],
+      }), { status: 200 })
+    })
+    await mount()
+    await chooseMode('Live')
+    await createIdentity()
+    await submit('Add two Garden Rice Bowls')
+    expect(cartReads).toBeGreaterThanOrEqual(2)
+    expect(container.textContent).toContain('Synthetic Sprout')
+    expect(container.textContent).toContain('Garden Rice Bowl')
+    expect(container.textContent).toContain('₹330.00')
+    expect(container.textContent).toContain('Add to cart')
+    expect(container.textContent).toContain('succeeded')
+    const cartRequest = fetchMock.mock.calls.find(([input]) => String(input).endsWith('/api/cart/panel'))
+    expect(new Headers(cartRequest?.[1]?.headers).get('Authorization')).toBe('Bearer temporary-dev-token')
+    expect(container.textContent).not.toContain('temporary-dev-token')
+    expect(localStorage.length).toBe(0)
+  })
+
   it.each(['network', '503'])('resends an explicit %s retry with the exact payload and renders a replay only once', async (failure) => {
     let chatCount = 0
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
       if (String(input).endsWith('/api/auth/demo-login')) {
         return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
       }
+      if (String(input).endsWith('/api/cart/panel')) return new Response(JSON.stringify(emptyLiveCart), { status: 200 })
       chatCount += 1
       if (chatCount === 1 && failure === 'network') throw new TypeError('private network detail')
       return chatCount === 1
@@ -186,6 +233,7 @@ describe('chat mode integration', () => {
       if (String(input).endsWith('/api/auth/demo-login')) {
         return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
       }
+      if (String(input).endsWith('/api/cart/panel')) return new Response(JSON.stringify(emptyLiveCart), { status: 200 })
       chatCount += 1
       if (chatCount === 2) return new Response(JSON.stringify({ detail: 'private failure detail' }), { status: 503 })
       return new Response(JSON.stringify(liveResponse), { status: 200 })
@@ -220,6 +268,7 @@ describe('chat mode integration', () => {
       if (String(input).endsWith('/api/auth/demo-login')) {
         return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
       }
+      if (String(input).endsWith('/api/cart/panel')) return new Response(JSON.stringify(emptyLiveCart), { status: 200 })
       chatCount += 1
       if (chatCount === 2) return new Response(JSON.stringify({ detail: 'private conflict detail' }), { status: 409 })
       return new Response(JSON.stringify(liveResponse), { status: 200 })
@@ -260,6 +309,7 @@ describe('chat mode integration', () => {
       if (String(input).endsWith('/api/auth/demo-login')) {
         return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
       }
+      if (String(input).endsWith('/api/cart/panel')) return new Response(JSON.stringify(emptyLiveCart), { status: 200 })
       chatCount += 1
       if (chatCount === 1) return new Promise<Response>((resolve) => { finishFirstRequest = resolve })
       return new Response(JSON.stringify(liveResponse), { status: 200 })
@@ -357,6 +407,7 @@ describe('chat mode integration', () => {
         tokenNumber += 1
         return new Response(JSON.stringify({ access_token: `identity-token-${tokenNumber}`, token_type: 'bearer', expires_in: 1800 }), { status: 200 })
       }
+      if (String(input).endsWith('/api/cart/panel')) return new Response(JSON.stringify(emptyLiveCart), { status: 200 })
       chatCount += 1
       if (chatCount === 2) return new Response(JSON.stringify({ detail: 'private unauthorized detail' }), { status: 401 })
       return new Response(JSON.stringify(liveResponse), { status: 200 })
@@ -400,6 +451,7 @@ describe('chat mode integration', () => {
       if (String(input).endsWith('/api/auth/demo-login')) {
         return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
       }
+      if (String(input).endsWith('/api/cart/panel')) return new Response(JSON.stringify(emptyLiveCart), { status: 200 })
       return new Response(JSON.stringify({ detail: 'backend secret and raw traceback' }), { status })
     })
     await mount()
@@ -515,6 +567,7 @@ describe('chat mode integration', () => {
       if (String(input).endsWith('/api/auth/demo-login')) {
         return new Response(JSON.stringify({ access_token: 'temporary-dev-token', token_type: 'bearer', expires_in: 1800 }), { status: 200 })
       }
+      if (String(input).endsWith('/api/cart/panel')) return new Response(JSON.stringify(emptyLiveCart), { status: 200 })
       chatCount += 1
       if (chatCount === 2) return new Response(JSON.stringify({ detail: 'private API detail' }), { status: 503 })
       return new Response(JSON.stringify(liveResponse), { status: 200 })

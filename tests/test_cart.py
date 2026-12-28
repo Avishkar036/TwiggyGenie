@@ -4,6 +4,7 @@ from decimal import Decimal
 import hashlib
 import json
 from pathlib import Path
+from threading import Barrier
 from uuid import UUID, uuid4
 
 import jwt
@@ -13,6 +14,7 @@ from fastapi.testclient import TestClient
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import SecretStr
+from sqlalchemy import func, select
 
 from backend.app.auth import create_access_token, get_auth_settings
 from backend.app.config import Settings
@@ -54,8 +56,8 @@ TEST_SETTINGS = Settings(
 
 
 @pytest.fixture
-def cart_api():
-    engine = create_database_engine("sqlite+pysqlite:///:memory:")
+def cart_api(tmp_path):
+    engine = create_database_engine(f"sqlite+pysqlite:///{tmp_path / 'cart.sqlite'}")
     Base.metadata.create_all(engine)
     session_factory = create_session_factory(engine)
     first_user, second_user = User(), User()
@@ -173,12 +175,69 @@ def test_cart_endpoints_require_authentication(cart_api) -> None:
     client, _, _ = cart_api
     for response in (
         client.get("/api/cart"),
+        client.get("/api/cart/panel"),
         client.post("/api/cart/items", json={"dish_id": "D0001", "quantity": 1}),
         client.patch("/api/cart/items/00000000-0000-0000-0000-000000000001", json={"quantity": 1}),
         client.delete("/api/cart/items/00000000-0000-0000-0000-000000000001"),
     ):
         assert response.status_code == 401
         assert response.headers["www-authenticate"] == "Bearer"
+
+
+def test_live_cart_panel_is_read_only_authenticated_and_owner_scoped(cart_api) -> None:
+    client, session_factory, (owner_headers, other_headers) = cart_api
+
+    empty = client.get("/api/cart/panel", headers=owner_headers)
+    assert empty.status_code == 200
+    assert empty.json() == {
+        "cart_id": None, "restaurant_name": None, "items": [], "subtotal": "0.00",
+        "validation_warnings": [],
+    }
+    with session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(Cart)) == 0
+
+    added = client.post("/api/cart/items", json={"dish_id": "D0001", "quantity": 2}, headers=owner_headers)
+    assert added.status_code == 200
+    owner_view = client.get("/api/cart/panel", headers=owner_headers)
+    assert owner_view.status_code == 200
+    body = owner_view.json()
+    assert body["restaurant_name"] == "One"
+    assert body["subtotal"] == "251.00"
+    assert body["items"][0] == {
+        "id": added.json()["items"][0]["id"], "dish_id": "D0001", "dish_name": "Dosa",
+        "quantity": 2, "unit_price": "125.50", "line_total": "251.00",
+        "veg_type": "veg", "jain_friendly": True, "allergens": [], "spice_level": 1,
+    }
+    assert "user_id" not in body and "delivery_address" not in body
+    other_view = client.get("/api/cart/panel", headers=other_headers)
+    assert other_view.status_code == 200
+    assert other_view.json()["cart_id"] is None
+    assert other_view.json()["items"] == []
+
+
+def test_concurrent_quantity_updates_serialize_and_leave_one_valid_quantity(cart_api) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    client, session_factory, (headers, _) = cart_api
+    added = client.post("/api/cart/items", json={"dish_id": "D0001", "quantity": 1}, headers=headers)
+    item_id = added.json()["items"][0]["id"]
+    barrier = Barrier(2)
+
+    def set_quantity(quantity: int):
+        barrier.wait(timeout=4)
+        return client.patch(f"/api/cart/items/{item_id}", json={"quantity": quantity}, headers=headers)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        responses = list(workers.map(set_quantity, (2, 3)))
+    assert all(response.status_code in {200, 409} for response in responses)
+    successful = [response for response in responses if response.status_code == 200]
+    assert successful
+    panel = client.get("/api/cart/panel", headers=headers)
+    assert panel.status_code == 200
+    assert panel.json()["items"][0]["quantity"] in {2, 3}
+    with session_factory() as session:
+        db_item = session.get(CartItem, UUID(item_id))
+        assert db_item is not None and db_item.quantity in {2, 3}
 
 
 def test_get_cart_creates_isolated_empty_cart(cart_api) -> None:

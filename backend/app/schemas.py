@@ -90,6 +90,31 @@ class CartValidationWarning(BaseModel):
     message: str
 
 
+class LiveCartPanelItem(BaseModel):
+    """Authenticated display projection for one active cart line."""
+
+    id: UUID
+    dish_id: str
+    dish_name: str
+    quantity: int = Field(gt=0)
+    unit_price: Decimal = Field(ge=0)
+    line_total: Decimal = Field(ge=0)
+    veg_type: Literal["veg", "egg", "nonveg"]
+    jain_friendly: bool
+    allergens: list[str]
+    spice_level: int = Field(ge=0, le=5)
+
+
+class LiveCartPanelResponse(BaseModel):
+    """Read-only cart panel response, including an explicit empty cart."""
+
+    cart_id: UUID | None
+    restaurant_name: str | None
+    items: list[LiveCartPanelItem]
+    subtotal: Decimal = Field(ge=0)
+    validation_warnings: list[CartValidationWarning] = Field(default_factory=list)
+
+
 class CartResponse(CartRead):
     """Cart details with snapshot subtotal and explicit safety uncertainty notices."""
 

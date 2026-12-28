@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from backend.app.auth import get_auth_settings, get_current_user
 from backend.app.config import Settings
 from backend.app.database import get_db
-from backend.app.models import ConversationTurn, Order, OrderConfirmation, User
+from backend.app.models import ConversationTurn, Order, OrderConfirmation, ToolActivitySnapshot, User
 from backend.app.services.conversation_sessions import (
     ConversationSessionNotFound,
     ConversationSessionVersionConflict,
@@ -186,6 +186,42 @@ class AgentChatResponse(BaseModel):
     conversation_stage: str | None = None
     pending_clarification_question: str | None = None
     missing_required_information: list[str] = Field(default_factory=list)
+    tool_events: list[ToolActivitySnapshot] = Field(default_factory=list, max_length=12)
+
+
+_ACTIVITY_TOOL_NAMES = frozenset({
+    "search_restaurants", "get_menu", "add_to_cart", "view_cart", "preview_order",
+    "place_order", "track_order", "cancel_order",
+})
+_POTENTIALLY_UNCERTAIN_TOOLS = frozenset({"add_to_cart", "place_order", "cancel_order"})
+
+
+def _verified_tool_events(messages: Any, *, start_index: int) -> list[ToolActivitySnapshot]:
+    """Project only completed tool-call/result pairs into safe UI activity."""
+    if not isinstance(messages, (list, tuple)):
+        return []
+    names_by_call_id: dict[str, str] = {}
+    for message in messages[start_index:]:
+        if getattr(message, "type", None) != "ai":
+            continue
+        for call in getattr(message, "tool_calls", None) or []:
+            if (isinstance(call, dict) and isinstance(call.get("id"), str)
+                    and isinstance(call.get("name"), str)
+                    and call["name"] in _ACTIVITY_TOOL_NAMES):
+                names_by_call_id[call["id"]] = call["name"]
+    events: list[ToolActivitySnapshot] = []
+    for message in messages[start_index:]:
+        if getattr(message, "type", None) != "tool":
+            continue
+        tool_name = names_by_call_id.get(getattr(message, "tool_call_id", None))
+        if tool_name is None or getattr(message, "name", None) not in (None, tool_name):
+            continue
+        if getattr(message, "status", None) == "error":
+            event_state = "uncertain" if tool_name in _POTENTIALLY_UNCERTAIN_TOOLS else "failed"
+        else:
+            event_state = "succeeded"
+        events.append(ToolActivitySnapshot(tool_name=tool_name, state=event_state))
+    return events[:12]
 
 
 @router.post("/chat", response_model=AgentChatResponse)
@@ -488,6 +524,7 @@ async def chat(
             conversation_stage=result.get("conversation_stage"),
             pending_clarification_question=result.get("pending_clarification_question"),
             missing_required_information=result.get("missing_required_information", []),
+            tool_events=_verified_tool_events(messages, start_index=len(input_messages)),
         )
         if order_action_context.preview_confirmation_id is not None:
             confirmation = db.scalar(

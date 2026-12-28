@@ -17,6 +17,7 @@ from backend.app.models.entities import (
     OrderConfirmation,
     OrderItem,
     Restaurant,
+    ToolActivitySnapshot,
     User,
 )
 
@@ -37,5 +38,6 @@ __all__ = [
     "OrderConfirmation",
     "OrderItem",
     "Restaurant",
+    "ToolActivitySnapshot",
     "User",
 ]

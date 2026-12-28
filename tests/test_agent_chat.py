@@ -103,6 +103,33 @@ def _user(factory,city="Pune"):
     return user_id,auth.create_access_token(user_id,SETTINGS)
 
 
+def test_chat_tool_activity_is_projected_only_from_real_tool_result_pairs():
+    tool_id = "verified-tool-call"
+    messages = [
+        HumanMessage(content="Find vegetarian restaurants in Pune"),
+        AIMessage(content="", tool_calls=[{
+            "type": "tool_call", "id": tool_id, "name": "search_restaurants", "args": {"city": "Pune"},
+        }]),
+        ToolMessage(content='[{"id":"R001"}]', tool_call_id=tool_id, name="search_restaurants"),
+        AIMessage(content="Verified results are available."),
+    ]
+    events = agent_chat._verified_tool_events(messages, start_index=1)
+    assert [event.model_dump() for event in events] == [
+        {"tool_name": "search_restaurants", "state": "succeeded"}
+    ]
+    assert agent_chat._verified_tool_events(messages[:2], start_index=1) == []
+    malformed = [
+        AIMessage(content="", tool_calls=[{
+            "type": "tool_call", "id": "another-call", "name": "cancel_order", "args": {"order_id": "private"},
+        }]),
+        ToolMessage(content="private payload", tool_call_id="another-call", name="cancel_order", status="error"),
+    ]
+    assert [event.model_dump() for event in agent_chat._verified_tool_events(malformed, start_index=0)] == [
+        {"tool_name": "cancel_order", "state": "uncertain"}
+    ]
+    assert "private" not in repr(agent_chat._verified_tool_events(malformed, start_index=0))
+
+
 def test_chat_requires_valid_nonexpired_jwt(chat_context, monkeypatch):
     client,factory=chat_context
     graph_calls = []
@@ -1103,7 +1130,7 @@ def test_chat_builds_server_config_and_returns_minimal_response(chat_context,mon
     response=client.post("/api/agent/chat",json={"message":"Find pizza"},headers={"Authorization":f"Bearer {token}"})
     assert response.status_code==200
     body=response.json()
-    assert set(body)=={"session_id","assistant_message","conversation_stage","pending_clarification_question","missing_required_information"}
+    assert set(body)=={"session_id","assistant_message","conversation_stage","pending_clarification_question","missing_required_information","tool_events"}
     assert body["session_id"]
     assert body["assistant_message"]=="Which dish do you prefer?"
     cfg=seen["config"]["configurable"]
