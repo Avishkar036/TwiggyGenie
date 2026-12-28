@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
@@ -390,6 +391,17 @@ _TRACKING_ITEM_FIELDS = ("dish_id", "quantity", "unit_price", "dish_name_snapsho
 def _decode_tracking(result: Any) -> dict[str, Any]:
     try:
         if result.is_error:
+            blocks = [getattr(block, "text", None) for block in result.content]
+            safe_blocks = [text for text in blocks if isinstance(text, str)]
+            if "Order not found." in safe_blocks:
+                raise TrackOrderError("Order not found.")
+            statuses = "PLACED|ACCEPTED|PREPARING|OUT_FOR_DELIVERY|DELIVERED|CANCELLED"
+            for text in safe_blocks:
+                if re.fullmatch(
+                    rf"Order cannot be cancelled because its current status is ({statuses})\.",
+                    text,
+                ):
+                    raise TrackOrderError(text)
             raise TrackOrderError("Order tracking failed.")
         payload: Any = result.structured_content
         if payload is None:
@@ -464,6 +476,15 @@ async def cancel_order(order_id: str, *, config: RunnableConfig) -> dict[str, An
     try:
         return _decode_tracking(result)
     except TrackOrderError as exc:
+        if str(exc) == "Order not found.":
+            raise CancelOrderError("Order not found.") from None
+        match = re.fullmatch(
+            r"Order cannot be cancelled because its current status is "
+            r"(PLACED|ACCEPTED|PREPARING|OUT_FOR_DELIVERY|DELIVERED|CANCELLED)\.",
+            str(exc),
+        )
+        if match:
+            raise CancelOrderError(str(exc)) from None
         if str(exc) == "Order tracking failed.":
             raise CancelOrderError("Order cancellation failed.") from None
         raise CancelOrderError("Order cancellation response is invalid.") from None

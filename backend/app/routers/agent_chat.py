@@ -54,6 +54,7 @@ from agent.order_action_policy import (
     HIGH_VALUE_ACK_PHRASE,
     explicitly_acknowledges_high_value,
     explicitly_approves_order,
+    explicit_order_action,
 )
 
 class SanitizedChatRoute(APIRoute):
@@ -296,6 +297,14 @@ async def chat(
             "trusted_high_value_preview_acknowledged": False,
             "high_value_acknowledged": False,
         }}
+        parsed_order_action = explicit_order_action(body.message)
+        if parsed_order_action is not None:
+            action, requested_order_id = parsed_order_action
+            invocation_config["configurable"]["trusted_order_action_kind"] = (
+                "track_order" if action == "track" else "cancel_order"
+            )
+            if requested_order_id is not None:
+                invocation_config["configurable"]["trusted_order_action_id"] = requested_order_id
         if validated_city:
             invocation_config["configurable"]["trusted_profile_city"] = validated_city
         # Coordinates are read only from the authenticated, validated profile.

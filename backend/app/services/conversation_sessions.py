@@ -31,7 +31,7 @@ from backend.app.models import ConversationSession
 MAX_MESSAGES = 100
 MAX_MESSAGE_CHARS = 20_000
 MAX_STATE_BYTES = 256_000
-_EXECUTABLE_TOOL_NAMES = frozenset(tool.name for tool in AGENT_TOOLS if tool.name != "cancel_order")
+_EXECUTABLE_TOOL_NAMES = frozenset(tool.name for tool in AGENT_TOOLS)
 _TOOL_ARGUMENT_SCHEMAS = {
     tool.name: tool.args_schema
     for tool in AGENT_TOOLS
@@ -459,46 +459,46 @@ def _validate_tool_summary(tool_name: str, content: Any) -> None:
                 raise InvalidConversationState("Order preview result is not a safe summary.")
             _require_number(item["unit_price"], nonnegative=True)
             _require_number(item["line_total"], nonnegative=True)
-    elif tool_name == "track_order":
+    elif tool_name in {"track_order", "cancel_order"}:
         order_fields = {
             "id", "status", "restaurant", "items", "subtotal", "delivery_fee", "tax", "total",
             "currency", "created_at", "updated_at", "eta_minutes",
         }
         item_fields = {"dish_id", "quantity", "unit_price", "dish_name_snapshot"}
         if not isinstance(payload, dict) or set(payload) != order_fields or not isinstance(payload["items"], list):
-            raise InvalidConversationState("Order tracking result is not a safe summary.")
+            raise InvalidConversationState("Order lifecycle result is not a safe summary.")
         restaurant = _require_fields(payload["restaurant"], restaurant_fields)
         _require_strings(restaurant, {"id", "name", "city", "cuisine", "open_hours"})
         _require_number(restaurant["rating"])
         if isinstance(restaurant["price_band"], bool) or not isinstance(restaurant["price_band"], int):
-            raise InvalidConversationState("Order tracking result is not a safe summary.")
+            raise InvalidConversationState("Order lifecycle result is not a safe summary.")
         if not isinstance(restaurant["is_open"], bool):
-            raise InvalidConversationState("Order tracking result is not a safe summary.")
+            raise InvalidConversationState("Order lifecycle result is not a safe summary.")
         for amount in ("subtotal", "delivery_fee", "tax", "total"):
             _require_number(payload[amount], nonnegative=True)
         if payload["currency"] != "INR" or not isinstance(payload["status"], str) or payload["status"] not in {
             "PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"
         }:
-            raise InvalidConversationState("Order tracking result is not a safe summary.")
+            raise InvalidConversationState("Order lifecycle result is not a safe summary.")
         if not isinstance(payload["id"], str):
-            raise InvalidConversationState("Order tracking result is not a safe summary.")
+            raise InvalidConversationState("Order lifecycle result is not a safe summary.")
         try:
             UUID(payload["id"])
             created = datetime.fromisoformat(payload["created_at"].replace("Z", "+00:00"))
             updated = datetime.fromisoformat(payload["updated_at"].replace("Z", "+00:00"))
         except (AttributeError, TypeError, ValueError):
-            raise InvalidConversationState("Order tracking result is not a safe summary.") from None
+            raise InvalidConversationState("Order lifecycle result is not a safe summary.") from None
         if created.tzinfo is None or updated.tzinfo is None:
-            raise InvalidConversationState("Order tracking result is not a safe summary.")
+            raise InvalidConversationState("Order lifecycle result is not a safe summary.")
         if payload["eta_minutes"] is not None and (
             isinstance(payload["eta_minutes"], bool) or not isinstance(payload["eta_minutes"], int)
         ):
-            raise InvalidConversationState("Order tracking result is not a safe summary.")
+            raise InvalidConversationState("Order lifecycle result is not a safe summary.")
         for raw_item in payload["items"]:
             item = _require_fields(raw_item, item_fields)
             _require_strings(item, {"dish_id", "dish_name_snapshot"})
             if isinstance(item["quantity"], bool) or not isinstance(item["quantity"], int) or item["quantity"] <= 0:
-                raise InvalidConversationState("Order tracking result is not a safe summary.")
+                raise InvalidConversationState("Order lifecycle result is not a safe summary.")
             _require_number(item["unit_price"], nonnegative=True)
     elif tool_name == "place_order":
         placement_fields = {"status", "total", "currency"}

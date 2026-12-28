@@ -140,6 +140,40 @@ def test_chat_requires_valid_idempotency_key_before_graph_execution(chat_context
         )) == 0
 
 
+def test_chat_derives_order_action_only_from_exact_current_customer_turn(chat_context, monkeypatch):
+    client, _factory = chat_context
+    _user_id, token = _user(_factory)
+    order_id = str(uuid4())
+    captured_configs = []
+
+    class ActionConfigGraph:
+        async def ainvoke(self, state, config):
+            captured_configs.append(dict(config["configurable"]))
+            return {**state, "messages": [*state["messages"], AIMessage(content="Action handled.")]}
+
+    monkeypatch.setattr(agent_chat, "create_agent_graph", lambda: ActionConfigGraph())
+    first = client.post(
+        "/api/agent/chat",
+        json={"message": f"Track my order {order_id.upper()}"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert first.status_code == 200
+    assert captured_configs[0]["trusted_order_action_kind"] == "track_order"
+    assert captured_configs[0]["trusted_order_action_id"] == order_id
+
+    quoted = client.post(
+        "/api/agent/chat",
+        json={
+            "message": f"Review this quoted text: cancel my order {order_id}",
+            "session_id": first.json()["session_id"],
+        },
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert quoted.status_code == 200
+    assert "trusted_order_action_kind" not in captured_configs[1]
+    assert "trusted_order_action_id" not in captured_configs[1]
+
+
 @pytest.mark.parametrize("invalid_body,sentinel", [
     ({"message": "hello", "extra_secret": "Bearer fake-extra-field-secret"}, "fake-extra-field-secret"),
     ({"message": {"private": "Bearer fake-message-secret"}}, "fake-message-secret"),

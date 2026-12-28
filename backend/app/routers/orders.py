@@ -144,13 +144,31 @@ def get_order(
     order_id: UUID,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    settings: Settings = Depends(get_auth_settings),
+    execution_grant: str | None = Header(default=None, alias="X-Twiggy-Execution-Grant"),
 ) -> OrderTrackingResponse:
-    """Return details only for an order owned by the authenticated user."""
-    order = db.scalar(_owned_order_query(order_id, current_user.id).with_for_update())
-    if order is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
-    if advance_order_once(order):
-        db.commit()
+    """Advance at most one simulator step for an owned order under its active fence."""
+    try:
+        claims = verify_cart_execution_grant(
+            execution_grant, user_id=current_user.id, settings=settings, required=True
+        )
+    except CartExecutionGrantDenied:
+        db.rollback()
+        raise HTTPException(status_code=403, detail="Execution authorization is invalid or unavailable") from None
+    assert claims is not None
+    # Authentication has opened a read transaction; end it before the short,
+    # grant-authorized order transition transaction begins.
+    db.rollback()
+    try:
+        with db.begin():
+            authorize_cart_mutation_in_transaction(db, user_id=current_user.id, claims=claims)
+            order = db.scalar(_owned_order_query(order_id, current_user.id).with_for_update())
+            if order is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
+            advance_order_once(order)
+    except CartExecutionGrantDenied:
+        db.rollback()
+        raise HTTPException(status_code=403, detail="Execution authorization is invalid or unavailable") from None
     return _order_response(order)
 
 
@@ -213,22 +231,38 @@ def cancel_order(
     order_id: UUID,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    settings: Settings = Depends(get_auth_settings),
+    execution_grant: str | None = Header(default=None, alias="X-Twiggy-Execution-Grant"),
 ) -> OrderTrackingResponse:
-    """Cancel an owned order only while it remains in the PLACED state."""
-    order = db.scalar(_owned_order_query(order_id, current_user.id).with_for_update())
-    if order is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
-    if order.status != "PLACED":
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={
-                "code": "order_cannot_be_cancelled",
-                "message": "Orders can only be cancelled while status is PLACED",
-                "current_status": order.status,
-            },
+    """Cancel an eligible owned order within the current active execution fence."""
+    try:
+        claims = verify_cart_execution_grant(
+            execution_grant, user_id=current_user.id, settings=settings, required=True
         )
-    order.status = "CANCELLED"
-    db.commit()
+    except CartExecutionGrantDenied:
+        db.rollback()
+        raise HTTPException(status_code=403, detail="Execution authorization is invalid or unavailable") from None
+    assert claims is not None
+    db.rollback()
+    try:
+        with db.begin():
+            authorize_cart_mutation_in_transaction(db, user_id=current_user.id, claims=claims)
+            order = db.scalar(_owned_order_query(order_id, current_user.id).with_for_update())
+            if order is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
+            if order.status != "PLACED":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": "order_cannot_be_cancelled",
+                        "message": "Orders can only be cancelled while status is PLACED",
+                        "current_status": order.status,
+                    },
+                )
+            order.status = "CANCELLED"
+    except CartExecutionGrantDenied:
+        db.rollback()
+        raise HTTPException(status_code=403, detail="Execution authorization is invalid or unavailable") from None
     return _order_response(order)
 
 

@@ -92,7 +92,7 @@ The authenticated LangGraph agent uses the first-party Streamable HTTP MCP serve
 Only the Python SDK integration is covered by tests; vendor-specific client
 interoperability has not been verified.
 
-## Conversation session persistence (Phase 5C)
+## Conversation session persistence (Phase 5C and order actions)
 
 Persisted conversation details use a strict allowlist (`city`, `cuisine`, and
 `dish_preference`). Tool-call arguments are checked against each executable tool's
@@ -114,14 +114,24 @@ or confirmation. Pattern checks can reject recognizable secrets and location str
 but cannot guarantee detection of unlabelled secrets or arbitrary address formats; a
 separate privacy and data-handling policy is required for that protection.
 
-The conversational graph intentionally excludes `track_order`: Commerce advances an
-order by one due lifecycle step when that endpoint is read, so replaying a chat turn
-could advance the order again. `view_cart` remains available, but Commerce creates an
-empty active cart when none exists. This is an idempotent-style write, not a side-effect-
-free read. Turn-level idempotency and per-session active-turn claims are enabled in
-the chat route for existing sessions. A competing turn receives 409 before graph
-execution. New-session requests have no session to claim and retain the existing
-reservation behavior.
+Conversational `track_order` and `cancel_order` are available only from a strict,
+server-parsed current customer turn containing one valid order UUID. The route does
+not infer action authority from history, model flags, model arguments, or tool output.
+The graph dispatches exactly one selected action with the server-bound ID and returns
+a deterministic summary after the tool result; it does not call the model again to
+interpret that result. Commerce scopes both operations to the authenticated owner and
+checks the current signed execution grant and ACTIVE fence in the same transaction
+as the order lookup/state change. Cancellation is accepted only from `PLACED`.
+Unknown and another user's order have the same not-found response. A tracking request
+can advance at most one due simulator transition, so tracking is never automatically
+polled. An uncertain cancellation is reported as unconfirmed and is not retried; the
+customer must explicitly request tracking to inspect the current backend status.
+
+`view_cart` remains available, but Commerce creates an empty active cart when none
+exists. This is an idempotent-style write, not a side-effect-free read. Turn-level
+idempotency and per-session active-turn claims are enabled in the chat route for
+existing sessions. A competing turn receives 409 before graph execution. New-session
+requests have no session to claim and retain the existing reservation behavior.
 
 The `conversation_turns` table is the additive idempotency ledger used by the chat
 route. Its fingerprint is SHA-256 over canonical JSON containing the exact validated
@@ -390,21 +400,19 @@ the serialization point first commits before revocation; if revocation gets it
 first, the mutation sees a terminal turn/fence and writes nothing. No such
 transaction is held across model or MCP network work.
 
-This is a deliberately narrow first Commerce boundary. Direct `PATCH` and
-`DELETE` cart-item routes, order preview/confirmation, placement, cancellation,
-tracking, and other Commerce operations do not yet perform this fence check;
-some are not executable by chat, but remain separate authenticated legacy API
-paths. Grantless MCP requests are still accepted for compatibility, while the
-protected add/cart-create operations reject them at Commerce. A valid grant
-only authorizes these protected writes while its exact durable fence and turn
-remain active; signature validation at MCP admission alone does not provide
-that guarantee. Broader Commerce enforcement and PostgreSQL live concurrency
-verification for the new cart boundary are still required before treating all
-Commerce operations as execution-fenced.
+This remains a deliberately narrow Commerce boundary. Cart addition and implicit
+cart creation, order placement, state-changing order tracking, and cancellation
+check the exact durable fence at their Commerce side-effect boundary. Direct
+`PATCH`/`DELETE` cart-item routes, order preview/confirmation, and other Commerce
+operations remain outside that execution-fence check. Grantless MCP requests may
+still be admitted for compatibility, but these protected operations reject them
+at Commerce. A valid grant authorizes a protected operation only while its exact
+durable fence and turn remain active; signature validation at MCP admission alone
+does not provide that guarantee.
 
 Remaining enforcement must cover every other authenticated path that can trigger
 a local Commerce write, including cart-item `PATCH`/`DELETE`, order preview and
-confirmation, placement, cancellation, and any state-changing tracking behavior.
+confirmation, and other unprotected Commerce writes.
 Each check must run at the Commerce side-effect boundary in the same database
 transaction as its local write; checking only in the chat route or MCP server
 would leave a time-of-check/time-of-use race. Any external non-database side
@@ -456,8 +464,10 @@ that failed or uncertain requests had no effects.
 
 The authenticated chat executable allowlist includes restaurant search, menu
 retrieval, cart operations, order preview, and confirmation-gated order
-placement. cancel_order and track_order remain excluded from chat; operator
-reconciliation is internal-only.
+placement. `track_order` and `cancel_order` are available only through an explicit,
+server-parsed current-turn customer request, and both require the authenticated
+owner plus a valid execution grant and active fence at Commerce. Operator
+reconciliation remains internal-only.
 
 When the first Groq call in a turn fails with provider throttling (HTTP 429), a
 provider server error, or a provider connection/timeout error, the graph may

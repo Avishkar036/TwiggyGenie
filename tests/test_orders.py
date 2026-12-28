@@ -522,6 +522,24 @@ def test_tracking_requires_auth_and_scopes_order_to_owner(order_api) -> None:
     assert client.get("/api/orders/00000000-0000-0000-0000-000000000001", headers=owner_headers).status_code == 404
 
 
+def test_tracking_and_cancellation_require_the_current_active_execution_grant(order_api) -> None:
+    client, session_factory, (owner_headers, _) = order_api
+    order = _placed_order(client, owner_headers)
+    grantless_headers = {
+        key: value for key, value in owner_headers.items()
+        if key != "X-Twiggy-Execution-Grant"
+    }
+
+    tracking = client.get(f"/api/orders/{order['id']}", headers=grantless_headers)
+    cancellation = client.post(
+        f"/api/orders/{order['id']}/cancel", headers=grantless_headers
+    )
+
+    assert tracking.status_code == cancellation.status_code == 403
+    with session_factory() as session:
+        assert session.get(Order, UUID(order["id"])).status == "PLACED"
+
+
 @pytest.mark.parametrize(
     "lifecycle_status",
     ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"],
@@ -556,6 +574,19 @@ def test_only_placed_order_can_be_cancelled(order_api) -> None:
     )
     assert response.status_code == 200
     assert response.json()["status"] == "CANCELLED"
+    with session_factory() as session:
+        assert session.get(Order, UUID(order["id"])).status == "CANCELLED"
+
+
+def test_repeated_cancellation_returns_ineligible_without_changing_terminal_order(order_api) -> None:
+    client, session_factory, (headers, _) = order_api
+    order = _placed_order(client, headers)
+    first = client.post(f"/api/orders/{order['id']}/cancel", headers=headers)
+    repeated = client.post(f"/api/orders/{order['id']}/cancel", headers=headers)
+
+    assert first.status_code == 200 and first.json()["status"] == "CANCELLED"
+    assert repeated.status_code == 409
+    assert repeated.json()["detail"]["current_status"] == "CANCELLED"
     with session_factory() as session:
         assert session.get(Order, UUID(order["id"])).status == "CANCELLED"
 

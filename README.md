@@ -48,6 +48,9 @@ state, and durable execution fencing.
   cart snapshot under transaction before placement.
 - Authenticated order-placement status lookup for recovery. Uncertain turns are
   not automatically retried.
+- Explicit conversational order tracking and cancellation by order UUID. Commerce
+  enforces owner visibility, the current execution fence, and cancellation
+  eligibility; an uncertain cancellation is never automatically repeated.
 - Durable session turn claims, idempotency, execution fences, and short-lived
   RS256 execution grants.
 - Responsive React chat with separate scripted Demo mode and authenticated
@@ -97,10 +100,18 @@ Commerce. Restaurant and menu reads use actual catalog records. Cart prices and
 subtotals are computed by Commerce, not supplied by the model.
 
 Chat's executable tool allowlist includes restaurant search, menu retrieval,
-cart addition/view, order preview, and the guarded placement tool. Chat
-cancellation and tracking tools are excluded. This does not mean every
-standalone Commerce mutation route is grant-protected. Payment and external
-fulfillment are not implemented.
+cart addition/view, order preview, confirmation-gated placement, order tracking,
+and cancellation. Tracking or cancellation runs only when the current
+authenticated customer message explicitly requests that single action and
+contains one valid order UUID. Model arguments cannot choose a different order
+or trigger cancellation from prior history or tool output. Commerce applies
+owner-scoped reads, active execution-grant/fence checks, and cancellation
+eligibility under its database transaction. A tracking request advances at most
+one due simulated order status; the graph does not poll or request a second
+tracking call. Cancellation is allowed only from `PLACED`. If its network result
+is uncertain, the assistant says it could not confirm and does not retry. Other
+standalone routes may have separate authorization boundaries. Payment and
+external fulfillment are not implemented.
 
 If the first Groq call is rate-limited, times out, or receives a provider
 server error, Live chat can use a small deterministic fallback for an

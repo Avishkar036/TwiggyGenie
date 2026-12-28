@@ -266,6 +266,31 @@ def _round_trip_tool_call(name: str, args: dict, content: str) -> dict:
     return deserialize_conversation_state(serialize_conversation_state(state))
 
 
+def test_cancel_order_safe_status_projection_round_trips_in_conversation_history():
+    order_id = "8504c8e9-6a2a-4f66-9bc9-4ddad79907ab"
+    result = {
+        "id": order_id,
+        "status": "CANCELLED",
+        "restaurant": {
+            "id": "R001", "name": "Green Leaf", "city": "Pune", "cuisine": "Indian",
+            "rating": "4.5", "price_band": 2, "is_open": True, "open_hours": "10-22",
+        },
+        "items": [{
+            "dish_id": "D0001", "quantity": 1, "unit_price": "210.00",
+            "dish_name_snapshot": "Paneer Tikka",
+        }],
+        "subtotal": "210.00", "delivery_fee": "0.00", "tax": "0.00",
+        "total": "210.00", "currency": "INR",
+        "created_at": "2026-12-28T10:00:00+00:00",
+        "updated_at": "2026-12-28T10:01:00+00:00", "eta_minutes": None,
+    }
+    restored = _round_trip_tool_call(
+        "cancel_order", {"order_id": order_id}, json.dumps(result)
+    )
+    assert restored["messages"][0].tool_calls[0]["name"] == "cancel_order"
+    assert restored["messages"][1].name == "cancel_order"
+    assert json.loads(restored["messages"][1].content)["status"] == "CANCELLED"
+
 @pytest.mark.parametrize("args", [
     {"city": "Pune", "cuisine": None, "veg_available": None, "min_rating": None,
      "skip": 0, "limit": 20},

@@ -2442,7 +2442,11 @@ async def test_cancel_order_safely_handles_business_http_json_and_connection_fai
         requests.append(request)
         order_path_id = request.url.path.split("/")[-2]
         if order_path_id.endswith("409"):
-            return httpx2.Response(409, json={"detail": "private current order status"})
+            return httpx2.Response(409, json={"detail": {
+                "code": "order_cannot_be_cancelled",
+                "message": "Orders can only be cancelled while status is PLACED",
+                "current_status": "PREPARING",
+            }})
         if order_path_id.endswith("500"):
             return httpx2.Response(500, text="private database traceback")
         if order_path_id.endswith("201"):
@@ -2468,6 +2472,7 @@ async def test_cancel_order_safely_handles_business_http_json_and_connection_fai
 
     assert all(result.is_error for result in results)
     assert "cannot be cancelled" in results[0].content[0].text
+    assert "PREPARING" in results[0].content[0].text
     combined = " ".join(result.content[0].text for result in results)
     for private_detail in (
         "private current order status",
