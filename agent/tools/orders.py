@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
@@ -395,13 +394,6 @@ def _decode_tracking(result: Any) -> dict[str, Any]:
             safe_blocks = [text for text in blocks if isinstance(text, str)]
             if "Order not found." in safe_blocks:
                 raise TrackOrderError("Order not found.")
-            statuses = "PLACED|ACCEPTED|PREPARING|OUT_FOR_DELIVERY|DELIVERED|CANCELLED"
-            for text in safe_blocks:
-                if re.fullmatch(
-                    rf"Order cannot be cancelled because its current status is ({statuses})\.",
-                    text,
-                ):
-                    raise TrackOrderError(text)
             raise TrackOrderError("Order tracking failed.")
         payload: Any = result.structured_content
         if payload is None:
@@ -435,6 +427,29 @@ def _decode_tracking(result: Any) -> dict[str, Any]:
         raise
     except Exception:
         raise TrackOrderError("Order tracking response is invalid.") from None
+
+
+_ORDER_STATUSES = frozenset({
+    "PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"
+})
+
+
+def _decode_cancellation_ineligible(result: Any) -> dict[str, str] | None:
+    """Accept only the typed, whitelisted Commerce business rejection."""
+    if getattr(result, "is_error", True):
+        return None
+    payload: Any = getattr(result, "structured_content", None)
+    if isinstance(payload, dict) and set(payload) == {"result"}:
+        payload = payload["result"]
+    if (
+        isinstance(payload, dict)
+        and set(payload) == {"error_code", "status"}
+        and payload.get("error_code") == "cancellation_ineligible"
+        and isinstance(payload.get("status"), str)
+        and payload["status"] in _ORDER_STATUSES
+    ):
+        return {"error_code": "cancellation_ineligible", "status": payload["status"]}
+    return None
 
 
 @tool("track_order", args_schema=TrackOrderArguments)
@@ -477,18 +492,15 @@ async def cancel_order(order_id: str, *, config: RunnableConfig) -> str:
     except Exception:
         raise CancelOrderError("Order cancellation is unavailable.") from None
 
+    ineligible = _decode_cancellation_ineligible(result)
+    if ineligible is not None:
+        return json.dumps(ineligible, separators=(",", ":"))
+
     try:
         return json.dumps(_decode_tracking(result), separators=(",", ":"), ensure_ascii=False)
     except TrackOrderError as exc:
         if str(exc) == "Order not found.":
             raise CancelOrderError("Order not found.") from None
-        match = re.fullmatch(
-            r"Order cannot be cancelled because its current status is "
-            r"(PLACED|ACCEPTED|PREPARING|OUT_FOR_DELIVERY|DELIVERED|CANCELLED)\.",
-            str(exc),
-        )
-        if match:
-            raise CancelOrderError(str(exc)) from None
         if str(exc) == "Order tracking failed.":
             raise CancelOrderError("Order cancellation failed.") from None
         raise CancelOrderError("Order cancellation response is invalid.") from None

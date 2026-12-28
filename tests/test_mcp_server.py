@@ -2470,9 +2470,11 @@ async def test_cancel_order_safely_handles_business_http_json_and_connection_fai
             )
         )
 
-    assert all(result.is_error for result in results)
-    assert "cannot be cancelled" in results[0].content[0].text
-    assert "PREPARING" in results[0].content[0].text
+    assert results[0].is_error is False
+    assert results[0].structured_content == {
+        "error_code": "cancellation_ineligible", "status": "PREPARING"
+    }
+    assert all(result.is_error for result in results[1:])
     combined = " ".join(result.content[0].text for result in results)
     for private_detail in (
         "private current order status",
@@ -2483,6 +2485,67 @@ async def test_cancel_order_safely_handles_business_http_json_and_connection_fai
     ):
         assert private_detail not in combined
     assert len(requests) == 4  # One attempt per invocation; cancellation is never retried.
+
+
+@pytest.mark.anyio
+async def test_cancel_order_only_returns_typed_ineligibility_for_exact_commerce_contract(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    responses = [
+        httpx2.Response(409, json={"detail": {
+            "code": "order_cannot_be_cancelled", "current_status": "ACCEPTED",
+            "message": "Orders can only be cancelled while status is PLACED",
+        }}),
+        httpx2.Response(409, json={"detail": {
+            "code": "other_conflict", "current_status": "ACCEPTED",
+        }}),
+        httpx2.Response(409, json={"detail": {
+            "code": "order_cannot_be_cancelled", "current_status": "private status",
+        }}),
+        httpx2.Response(409, text="private Commerce detail"),
+    ]
+
+    async def commerce_api(_request: httpx2.Request) -> httpx2.Response:
+        return responses.pop(0)
+
+    monkeypatch.setattr(
+        server_module, "get_commerce_client",
+        lambda: CommerceAPIClient("http://commerce.test", transport=httpx2.MockTransport(commerce_api)),
+    )
+    results = [await _call_cancel_order_tool(
+        authorization="Bearer cancel-secret",
+        arguments={"order_id": "d5b109ce-ea89-4b08-ae6a-46a2fbe0c233"},
+    ) for _ in range(4)]
+    assert results[0].is_error is False
+    assert results[0].structured_content == {"error_code": "cancellation_ineligible", "status": "ACCEPTED"}
+    assert all(result.is_error for result in results[1:])
+    assert "private" not in " ".join(block.text for result in results for block in result.content)
+
+
+@pytest.mark.anyio
+async def test_cancel_order_unknown_and_forbidden_responses_do_not_disclose_order_details(monkeypatch) -> None:
+    from mcp_server import server as server_module
+
+    responses = [
+        httpx2.Response(404, json={"detail": "private owner/order metadata"}),
+        httpx2.Response(403, json={"detail": "private grant and owner metadata"}),
+    ]
+
+    async def commerce_api(_request: httpx2.Request) -> httpx2.Response:
+        return responses.pop(0)
+
+    monkeypatch.setattr(
+        server_module, "get_commerce_client",
+        lambda: CommerceAPIClient("http://commerce.test", transport=httpx2.MockTransport(commerce_api)),
+    )
+    results = [await _call_cancel_order_tool(
+        authorization="Bearer cancel-secret",
+        arguments={"order_id": "d5b109ce-ea89-4b08-ae6a-46a2fbe0c233"},
+    ) for _ in range(2)]
+    assert all(result.is_error for result in results)
+    joined = " ".join(block.text for result in results for block in result.content)
+    assert "private" not in joined
+    assert "cancel-secret" not in joined
 
 
 @pytest.mark.anyio

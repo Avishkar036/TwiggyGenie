@@ -537,6 +537,42 @@ async def test_cancel_order_validates_and_forwards_uuid_and_token_exactly(monkey
 
 
 @pytest.mark.anyio
+async def test_cancel_order_preserves_typed_ineligible_status_as_definitive_result(monkeypatch):
+    from agent.tools import orders as module
+    from agent.tools.orders import cancel_order
+
+    calls = []
+
+    async def fake_call(url, token, name, arguments):
+        calls.append((url, token, name, arguments))
+        return _result({"error_code": "cancellation_ineligible", "status": "ACCEPTED"})
+
+    monkeypatch.setattr(module, "call_mcp_tool", fake_call)
+    output = await cancel_order.ainvoke(
+        {"order_id": str(uuid4())}, config=_config("Bearer cancellation-test")
+    )
+    assert json.loads(output) == {"error_code": "cancellation_ineligible", "status": "ACCEPTED"}
+    assert len(calls) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("payload", [
+    {"error_code": "cancellation_ineligible", "status": "PRIVATE"},
+    {"error_code": "cancellation_ineligible", "status": "ACCEPTED", "extra": "ignored?"},
+])
+async def test_cancel_order_rejects_malformed_typed_ineligibility(monkeypatch, payload):
+    from agent.tools import orders as module
+    from agent.tools.orders import CancelOrderError, cancel_order
+
+    async def fake_call(*args, **kwargs):
+        return _result(payload)
+
+    monkeypatch.setattr(module, "call_mcp_tool", fake_call)
+    with pytest.raises(CancelOrderError, match="response is invalid"):
+        await cancel_order.ainvoke({"order_id": str(uuid4())}, config=_config())
+
+
+@pytest.mark.anyio
 async def test_cancel_order_invalid_uuid_never_calls_mcp(monkeypatch):
     from agent.tools import orders as module
     from agent.tools.orders import cancel_order

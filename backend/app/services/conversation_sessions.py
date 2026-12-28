@@ -460,6 +460,17 @@ def _validate_tool_summary(tool_name: str, content: Any) -> None:
             _require_number(item["unit_price"], nonnegative=True)
             _require_number(item["line_total"], nonnegative=True)
     elif tool_name in {"track_order", "cancel_order"}:
+        if tool_name == "cancel_order" and isinstance(payload, dict):
+            if (
+                set(payload) == {"error_code", "status"}
+                and payload.get("error_code") == "cancellation_ineligible"
+                and isinstance(payload.get("status"), str)
+                and payload["status"] in {
+                    "PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"
+                }
+            ):
+                _validate_json_value(payload)
+                return
         order_fields = {
             "id", "status", "restaurant", "items", "subtotal", "delivery_fee", "tax", "total",
             "currency", "created_at", "updated_at", "eta_minutes",

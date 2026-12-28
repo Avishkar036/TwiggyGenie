@@ -291,6 +291,24 @@ def test_cancel_order_safe_status_projection_round_trips_in_conversation_history
     assert restored["messages"][1].name == "cancel_order"
     assert json.loads(restored["messages"][1].content)["status"] == "CANCELLED"
 
+
+def test_cancel_order_ineligible_summary_round_trips_but_untrusted_shapes_fail():
+    order_id = "8504c8e9-6a2a-4f66-9bc9-4ddad79907ab"
+    accepted = _round_trip_tool_call(
+        "cancel_order", {"order_id": order_id},
+        json.dumps({"error_code": "cancellation_ineligible", "status": "ACCEPTED"}),
+    )
+    assert json.loads(accepted["messages"][1].content) == {
+        "error_code": "cancellation_ineligible", "status": "ACCEPTED"
+    }
+    for unsafe in (
+        {"error_code": "cancellation_ineligible", "status": "PRIVATE"},
+        {"error_code": "cancellation_ineligible", "status": "ACCEPTED", "private": "data"},
+        {"error_code": "cancellation_uncertain", "status": "ACCEPTED"},
+    ):
+        with pytest.raises(InvalidConversationState):
+            _round_trip_tool_call("cancel_order", {"order_id": order_id}, json.dumps(unsafe))
+
 @pytest.mark.parametrize("args", [
     {"city": "Pune", "cuisine": None, "veg_available": None, "min_rating": None,
      "skip": 0, "limit": 20},

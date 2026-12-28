@@ -335,18 +335,20 @@ async def test_uncertain_cancellation_result_is_not_retried_or_model_continued(m
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("tool_name", "error_text", "expected"),
+    ("tool_name", "result", "is_error", "error_text", "expected"),
     [
-        ("track_order", "Order not found.", "I couldn't find that order for this account."),
+        ("track_order", None, True, "Order not found.", "I couldn't find that order for this account."),
         (
             "cancel_order",
-            "Order cannot be cancelled because its current status is PREPARING.",
-            "current status: PREPARING.",
+            {"error_code": "cancellation_ineligible", "status": "ACCEPTED"},
+            False,
+            "",
+            "current status: ACCEPTED.",
         ),
     ],
 )
 async def test_order_action_reports_backend_not_found_or_ineligible_status_once(
-    monkeypatch, tool_name, error_text, expected
+    monkeypatch, tool_name, result, is_error, error_text, expected
 ):
     from agent.tools import orders
 
@@ -356,7 +358,8 @@ async def test_order_action_reports_backend_not_found_or_ineligible_status_once(
     async def failed_result(*args):
         calls.append(args)
         return SimpleNamespace(
-            is_error=True, structured_content=None, content=[SimpleNamespace(text=error_text)]
+            is_error=is_error, structured_content=result,
+            content=[SimpleNamespace(text=error_text)] if is_error else [],
         )
 
     monkeypatch.setattr(orders, "call_mcp_tool", failed_result)
@@ -371,6 +374,50 @@ async def test_order_action_reports_backend_not_found_or_ineligible_status_once(
     assert len(calls) == 1
     assert expected in result["messages"][-1].content
     assert model.inputs == []
+
+
+@pytest.mark.anyio
+async def test_ineligible_cancellation_summary_persists_and_next_turn_can_run(monkeypatch):
+    from agent.tools import orders
+    from backend.app.services.conversation_sessions import (
+        deserialize_conversation_state,
+        serialize_conversation_state,
+    )
+
+    order_id = str(uuid4())
+    calls = []
+
+    async def fake_call(*args):
+        calls.append(args)
+        return SimpleNamespace(
+            is_error=False,
+            structured_content={"error_code": "cancellation_ineligible", "status": "ACCEPTED"},
+            content=[],
+        )
+
+    monkeypatch.setattr(orders, "call_mcp_tool", fake_call)
+    model = FakeChatModel([])
+    graph = create_agent_graph(model=model)
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content=f"Cancel my order {order_id}")]},
+        config={"configurable": {
+            "mcp_url": "http://localhost:8001/mcp", "authorization": "Bearer private",
+            "trusted_order_action_kind": "cancel_order", "trusted_order_action_id": order_id,
+        }},
+    )
+    assert len(calls) == 1
+    assert result["messages"][-1].content == (
+        "Commerce reports that this order cannot be cancelled in its current status: ACCEPTED."
+    )
+    stored = serialize_conversation_state(result)
+    restored = deserialize_conversation_state(stored)
+    tool_summary = json.loads(restored["messages"][-2].content)
+    assert tool_summary == {"error_code": "cancellation_ineligible", "status": "ACCEPTED"}
+    assert "private" not in repr(stored)
+    # A subsequent independent conversational turn is valid after persistence.
+    next_state = {**restored, "messages": [*restored["messages"], HumanMessage(content="Thanks") ]}
+    assert serialize_conversation_state(next_state)["messages"][-1]["content"] == "Thanks"
+    assert len(calls) == 1
 
 
 @pytest.mark.anyio

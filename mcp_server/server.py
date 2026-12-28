@@ -566,7 +566,6 @@ def create_app():
         if response.status_code == 404:
             raise ToolError("Order not found.")
         if response.status_code == 409:
-            current_status = None
             try:
                 payload = response.json()
                 detail = payload.get("detail") if isinstance(payload, dict) else None
@@ -575,13 +574,12 @@ def create_app():
                     if candidate in {
                         "PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"
                     }:
-                        current_status = candidate
+                        # This narrowly typed result distinguishes Commerce's
+                        # definitive business-rule rejection from a transport
+                        # failure. Never expose or parse arbitrary error text.
+                        return {"error_code": "cancellation_ineligible", "status": candidate}
             except (ValueError, TypeError):
                 pass
-            if current_status is not None:
-                raise ToolError(
-                    f"Order cannot be cancelled because its current status is {current_status}."
-                )
             raise ToolError("Commerce rejected cancellation because this order cannot be cancelled.")
         if response.status_code >= 500:
             raise ToolError("Order cancellation is temporarily unavailable.")
