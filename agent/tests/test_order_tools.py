@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
@@ -404,9 +405,10 @@ async def test_track_order_validates_and_forwards_uuid_and_token_exactly(monkeyp
     monkeypatch.setattr(module, "call_mcp_tool", fake_call)
     output = await track_order.ainvoke({"order_id": order_id}, config=_config("Bearer exact-track"))
     assert calls == [("http://localhost:8001/mcp", "Bearer exact-track", "track_order", {"order_id": order_id})]
-    assert output["status"] == "PREPARING" and output["eta_minutes"] == 25
-    assert "user_id" not in output and "id" not in output["items"][0]
-    assert "description" not in output["restaurant"]
+    projection = json.loads(output)
+    assert projection["status"] == "PREPARING" and projection["eta_minutes"] == 25
+    assert "user_id" not in projection and "id" not in projection["items"][0]
+    assert "description" not in projection["restaurant"]
 
 
 @pytest.mark.anyio
@@ -473,7 +475,7 @@ async def test_track_order_concurrent_invocations_keep_tokens_isolated(monkeypat
         track_order.ainvoke({"order_id": second_id}, config=_config("Bearer second")),
     )
     assert sorted(received) == sorted([("Bearer first", first_id), ("Bearer second", second_id)])
-    assert first["id"] == first_id and second["id"] == second_id
+    assert json.loads(first)["id"] == first_id and json.loads(second)["id"] == second_id
 
 
 @pytest.mark.anyio
@@ -529,8 +531,9 @@ async def test_cancel_order_validates_and_forwards_uuid_and_token_exactly(monkey
     assert calls == [("http://localhost:8001/mcp", "Bearer cancel-exact", "cancel_order", {"order_id": order_id})]
     # Request UUID spelling is forwarded exactly; response UUIDs are parsed
     # and projected using the shared Commerce tracking schema.
-    assert output["id"] == str(UUID(order_id)) and output["status"] == "CANCELLED"
-    assert "user_id" not in output and "id" not in output["items"][0]
+    projection = json.loads(output)
+    assert projection["id"] == str(UUID(order_id)) and projection["status"] == "CANCELLED"
+    assert "user_id" not in projection and "id" not in projection["items"][0]
 
 
 @pytest.mark.anyio
@@ -631,7 +634,7 @@ async def test_cancel_order_concurrent_tokens_are_isolated(monkeypatch):
         cancel_order.ainvoke({"order_id": second_id}, config=_config("Bearer second")),
     )
     assert sorted(received) == sorted([("Bearer first", first_id), ("Bearer second", second_id)])
-    assert first["id"] == first_id and second["id"] == second_id
+    assert json.loads(first)["id"] == first_id and json.loads(second)["id"] == second_id
 
 
 @pytest.mark.anyio
@@ -674,11 +677,11 @@ async def test_tracking_tools_accept_serialized_commerce_decimal_strings(monkeyp
         return _result(_serialized_tracking_response(status=status, eta_minutes=None if status == "CANCELLED" else 25))
 
     monkeypatch.setattr(module, "call_mcp_tool", fake_call)
-    output = await tool.ainvoke({"order_id": str(uuid4())}, config=_config())
-    assert output["restaurant"]["rating"] == Decimal("4.75")
-    assert output["items"][0]["unit_price"] == Decimal("10.125000000000000001")
-    assert output["subtotal"] == Decimal("20")
-    assert output["total"] == Decimal("20")
+    output = json.loads(await tool.ainvoke({"order_id": str(uuid4())}, config=_config()))
+    assert output["restaurant"]["rating"] == "4.75"
+    assert output["items"][0]["unit_price"] == "10.125000000000000001"
+    assert output["subtotal"] == "20"
+    assert output["total"] == "20"
 
 
 @pytest.mark.anyio

@@ -510,8 +510,7 @@ def _validate_tool_summary(tool_name: str, content: Any) -> None:
             raise InvalidConversationState("Order placement result is not a safe summary.")
         _require_number(payload["total"], nonnegative=True)
     else:
-        # Order lifecycle responses carry internal order identifiers and remain
-        # unpersistable in chat.
+        # Tools without a reviewed customer-facing projection remain unpersistable.
         raise InvalidConversationState("This tool result cannot be persisted.")
     _validate_json_value(payload)
 

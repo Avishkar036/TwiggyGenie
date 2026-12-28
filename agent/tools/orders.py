@@ -413,20 +413,24 @@ def _decode_tracking(result: Any) -> dict[str, Any]:
         if isinstance(payload, dict) and set(payload) == {"result"}:
             payload = payload["result"]
         order = _TrackingResponse.model_validate(payload)
-        return {
+        projection = {
             "id": str(order.id),
             "status": order.status,
             "restaurant": {field: getattr(order.restaurant, field) for field in _RESTAURANT_FIELDS},
             "items": [{field: getattr(item, field) for field in _TRACKING_ITEM_FIELDS} for item in order.items],
-            "subtotal": order.subtotal,
-            "delivery_fee": order.delivery_fee,
-            "tax": order.tax,
-            "total": order.total,
+            "subtotal": str(order.subtotal),
+            "delivery_fee": str(order.delivery_fee),
+            "tax": str(order.tax),
+            "total": str(order.total),
             "currency": order.currency,
-            "created_at": order.created_at,
-            "updated_at": order.updated_at,
+            "created_at": order.created_at.isoformat(),
+            "updated_at": order.updated_at.isoformat(),
             "eta_minutes": order.eta_minutes,
         }
+        projection["restaurant"]["rating"] = str(order.restaurant.rating)
+        for item in projection["items"]:
+            item["unit_price"] = str(item["unit_price"])
+        return projection
     except TrackOrderError:
         raise
     except Exception:
@@ -434,7 +438,7 @@ def _decode_tracking(result: Any) -> dict[str, Any]:
 
 
 @tool("track_order", args_schema=TrackOrderArguments)
-async def track_order(order_id: str, *, config: RunnableConfig) -> dict[str, Any]:
+async def track_order(order_id: str, *, config: RunnableConfig) -> str:
     """Track one order once; Commerce owns status advancement and ETA calculation."""
     mcp_url = _context(config, "mcp_url")
     authorization = _context(config, "authorization")
@@ -450,11 +454,11 @@ async def track_order(order_id: str, *, config: RunnableConfig) -> dict[str, Any
         raise TrackOrderError("Order tracking is unavailable.") from None
     except Exception:
         raise TrackOrderError("Order tracking is unavailable.") from None
-    return _decode_tracking(result)
+    return json.dumps(_decode_tracking(result), separators=(",", ":"), ensure_ascii=False)
 
 
 @tool("cancel_order", args_schema=TrackOrderArguments)
-async def cancel_order(order_id: str, *, config: RunnableConfig) -> dict[str, Any]:
+async def cancel_order(order_id: str, *, config: RunnableConfig) -> str:
     """Request cancellation once; Commerce decides ownership and eligibility."""
     mcp_url = _context(config, "mcp_url")
     authorization = _context(config, "authorization")
@@ -474,7 +478,7 @@ async def cancel_order(order_id: str, *, config: RunnableConfig) -> dict[str, An
         raise CancelOrderError("Order cancellation is unavailable.") from None
 
     try:
-        return _decode_tracking(result)
+        return json.dumps(_decode_tracking(result), separators=(",", ":"), ensure_ascii=False)
     except TrackOrderError as exc:
         if str(exc) == "Order not found.":
             raise CancelOrderError("Order not found.") from None

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from decimal import Decimal
 from types import SimpleNamespace
 from uuid import uuid4
@@ -398,6 +399,12 @@ async def test_tracking_tool_result_is_summarized_without_model_followup(monkeyp
     assert model.inputs == []
     assert result["messages"][-1].content.endswith("PREPARING.")
     assert "cancel another order" not in result["messages"][-1].content
+    from backend.app.services.conversation_sessions import serialize_conversation_state
+
+    persisted = serialize_conversation_state(result)
+    tool_result = json.loads(persisted["messages"][-2]["content"])
+    assert tool_result["status"] == "PREPARING"
+    assert tool_result["total"] == "330.00"
 
 
 @pytest.mark.anyio
@@ -622,6 +629,7 @@ async def test_malformed_supported_city_invocation_config_fails_closed(cities):
     ({"latitude":"NaN","longitude":4},(3,4),None,False),
 ])
 async def test_preview_coordinate_provenance_fail_closed(monkeypatch,trusted,model_coords,state_coords,expected):
+    import json
     from agent.tools import orders
     calls=[]
     async def fake_call(url, token, name, arguments):
