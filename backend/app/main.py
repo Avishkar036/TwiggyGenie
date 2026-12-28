@@ -24,7 +24,7 @@ def create_app(*, cors_allowed_origins: tuple[str, ...] | None = None) -> FastAP
         CORSMiddleware,
         allow_origins=list(origins),
         allow_credentials=False,
-        allow_methods=["POST", "PUT"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
         allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
     )
     application.include_router(eval_auth_router)

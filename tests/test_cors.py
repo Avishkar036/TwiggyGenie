@@ -93,5 +93,25 @@ def test_cors_allows_only_configured_origin_and_chat_headers() -> None:
             )
             assert unauthorized.status_code == 401
             assert unauthorized.headers["access-control-allow-origin"] == FRONTEND_ORIGIN
+
+            for method, path, requested_headers in (
+                ("GET", "/api/cart/panel", "authorization"),
+                ("PATCH", "/api/cart/items/00000000-0000-4000-8000-000000000001", "authorization,content-type"),
+                ("DELETE", "/api/cart/items/00000000-0000-4000-8000-000000000001", "authorization"),
+            ):
+                cart_preflight = client.options(
+                    path,
+                    headers={
+                        "Origin": FRONTEND_ORIGIN,
+                        "Access-Control-Request-Method": method,
+                        "Access-Control-Request-Headers": requested_headers,
+                    },
+                )
+                assert cart_preflight.status_code == 200
+                assert cart_preflight.headers["access-control-allow-origin"] == FRONTEND_ORIGIN
+                assert method in cart_preflight.headers["access-control-allow-methods"]
+                assert "authorization" in cart_preflight.headers["access-control-allow-headers"].lower()
+                if "content-type" in requested_headers:
+                    assert "content-type" in cart_preflight.headers["access-control-allow-headers"].lower()
     finally:
         application.dependency_overrides.clear()
