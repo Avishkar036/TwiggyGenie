@@ -9,7 +9,16 @@ from uuid import uuid4
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from agent.graph import BLOCKED_TOOLS, CHAT_TOOL_NAMES, EXECUTABLE_TOOLS, GRAPH_RECURSION_LIMIT, create_agent_graph
+from agent.graph import (
+    BLOCKED_TOOLS,
+    CHAT_TOOL_NAMES,
+    EXECUTABLE_TOOLS,
+    GRAPH_RECURSION_LIMIT,
+    MAX_MODEL_CALLS_PER_TURN,
+    MAX_TOOL_ROUNDS_PER_TURN,
+    GraphSafetyStopError,
+    create_agent_graph,
+)
 
 
 class FakeChatModel:
@@ -480,7 +489,7 @@ async def test_multiple_sequential_tool_rounds_complete(monkeypatch):
     monkeypatch.setattr(restaurants, "call_mcp_tool", fake_call)
     model = FakeChatModel([
         AIMessage(content="", tool_calls=[{"type": "tool_call", "name": "search_restaurants", "args": {}, "id": "round-1"}]),
-        AIMessage(content="", tool_calls=[{"type": "tool_call", "name": "search_restaurants", "args": {}, "id": "round-2"}]),
+        AIMessage(content="", tool_calls=[{"type": "tool_call", "name": "search_restaurants", "args": {"skip": 1}, "id": "round-2"}]),
         AIMessage(content="finished"),
     ])
     result = await create_agent_graph(model=model).ainvoke({"messages": [HumanMessage(content="Find restaurants in Pune; search twice")]}, config={
@@ -492,8 +501,7 @@ async def test_multiple_sequential_tool_rounds_complete(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_repeated_tool_calls_stop_at_application_recursion_limit(monkeypatch):
-    from langgraph.errors import GraphRecursionError
+async def test_repeated_identical_read_only_tool_call_is_not_executed_twice(monkeypatch):
     from agent.tools import restaurants
     calls = 0
     async def fake_call(*args):
@@ -501,19 +509,226 @@ async def test_repeated_tool_calls_stop_at_application_recursion_limit(monkeypat
         calls += 1
         return SimpleNamespace(is_error=False, structured_content=[], content=[])
     monkeypatch.setattr(restaurants, "call_mcp_tool", fake_call)
-    class RepeatingModel(FakeChatModel):
-        async def ainvoke(self, messages, config=None):
-            self.configs.append(config)
-            return AIMessage(content="", tool_calls=[{"type": "tool_call", "name": "search_restaurants",
-                                                        "args": {}, "id": f"loop-{len(self.configs)}"}])
-    graph = create_agent_graph(model=RepeatingModel([]))
-    with pytest.raises(GraphRecursionError):
-        await graph.ainvoke({"messages": [HumanMessage(content="loop")]}, config={"recursion_limit": 999})
-    assert calls <= GRAPH_RECURSION_LIMIT // 2 + 1
+    request = {"type": "tool_call", "name": "search_restaurants", "args": {"city": "Pune"}}
+    model = FakeChatModel([
+        AIMessage(content="", tool_calls=[{**request, "id": "loop-1"}]),
+        AIMessage(content="", tool_calls=[{**request, "id": "loop-2"}]),
+    ])
+    graph = create_agent_graph(model=model)
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content="Find restaurants in Pune") ]},
+        config={"recursion_limit": 999, "configurable": {
+            "supported_cities": ("Pune",), "mcp_url": "http://localhost:8001/mcp",
+            "authorization": "Bearer read-only-test",
+        }},
+    )
+    assert calls == 1
+    assert len(model.configs) == 2
+    assert "safely finish" in result["messages"][-1].content
     assert not hasattr(graph, "astream")
     assert not hasattr(graph, "stream")
     assert not hasattr(graph, "_compiled_graph")
     assert not hasattr(graph, "compiled_graph")
+
+
+@pytest.mark.anyio
+async def test_continuous_distinct_read_only_tool_requests_stop_before_graph_recursion_limit(monkeypatch):
+    from agent.tools import restaurants
+
+    calls = []
+
+    async def fake_call(*args):
+        calls.append(args)
+        return SimpleNamespace(is_error=False, structured_content=[], content=[])
+
+    monkeypatch.setattr(restaurants, "call_mcp_tool", fake_call)
+    model = FakeChatModel([
+        AIMessage(content="", tool_calls=[{
+            "type": "tool_call", "name": "search_restaurants",
+            "args": {"city": "Pune", "skip": index}, "id": f"bounded-{index}",
+        }])
+        for index in range(MAX_TOOL_ROUNDS_PER_TURN + 1)
+    ])
+    graph = create_agent_graph(model=model)
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content="Find restaurants in Pune")]},
+        config={"recursion_limit": 999, "configurable": {
+            "supported_cities": ("Pune",), "mcp_url": "http://localhost:8001/mcp",
+            "authorization": "Bearer bounded-test",
+        }},
+    )
+
+    assert len(calls) == MAX_TOOL_ROUNDS_PER_TURN
+    assert "safely finish" in result["messages"][-1].content
+    from backend.app.services.conversation_sessions import serialize_conversation_state
+    serialized = serialize_conversation_state(result, supported_cities=("Pune",))
+    assert serialized["messages"][-1]["content"] == result["messages"][-1].content
+
+
+@pytest.mark.anyio
+async def test_empty_and_unsupported_model_outputs_terminate_with_safe_response(monkeypatch):
+    from agent.tools import restaurants
+
+    called = []
+
+    async def fake_call(*args):
+        called.append(args)
+        return SimpleNamespace(is_error=False, structured_content=[], content=[])
+
+    monkeypatch.setattr(restaurants, "call_mcp_tool", fake_call)
+    outputs = [
+        AIMessage(content="   "),
+        AIMessage(content="", tool_calls=[{
+            "type": "tool_call", "name": "not_an_available_tool", "args": {}, "id": "unsupported",
+        }]),
+        AIMessage(content="", tool_calls=[{
+            "type": "tool_call", "name": "search_restaurants", "args": {"city": "Pune"}, "id": "bad-id",
+        }], invalid_tool_calls=[{"name": "malformed", "args": "not-json", "id": "bad-invalid"}]),
+        AIMessage(content="", tool_calls=[
+            {"type": "tool_call", "name": "search_restaurants", "args": {"city": "Pune"}, "id": "duplicate-id"},
+            {"type": "tool_call", "name": "view_cart", "args": {}, "id": "duplicate-id"},
+        ]),
+    ]
+    for output in outputs:
+        result = await create_agent_graph(model=FakeChatModel([output])).ainvoke(
+            {"messages": [HumanMessage(content="Find restaurants in Pune")]},
+            config={"configurable": {"supported_cities": ("Pune",)}},
+        )
+        assert result["messages"][-1].type == "ai"
+        assert result["messages"][-1].content.strip()
+        assert not getattr(result["messages"][-1], "tool_calls", None)
+    assert called == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure_kind", ["timeout", "rate_limit"])
+async def test_groq_timeout_and_rate_limit_use_one_read_only_discovery_fallback(monkeypatch, failure_kind):
+    from agent.tools import restaurants
+
+    calls = []
+
+    async def fake_call(*args):
+        calls.append(args)
+        return SimpleNamespace(is_error=False, structured_content=[], content=[])
+
+    monkeypatch.setattr(restaurants, "call_mcp_tool", fake_call)
+    if failure_kind == "timeout":
+        failure_type = type("APITimeoutError", (Exception,), {"__module__": "groq"})
+        failure = failure_type("private provider detail")
+    else:
+        failure_type = type("RateLimitError", (Exception,), {"__module__": "groq", "status_code": 429})
+        failure = failure_type("private provider detail")
+
+    class UnavailableModel(FakeChatModel):
+        async def ainvoke(self, messages, config=None):
+            self.configs.append(config)
+            self.inputs.append(messages)
+            raise failure
+
+    result = await create_agent_graph(model=UnavailableModel([])).ainvoke(
+        {"messages": [HumanMessage(content="Show vegetarian restaurants in Pune.")]},
+        config={
+            "configurable": {
+                "mcp_url": "http://localhost:8001/mcp",
+                "authorization": "Bearer isolated-test",
+                "supported_cities": ("Pune",),
+            }
+        },
+    )
+    assert len(calls) == 1
+    assert "deterministic catalog fallback" in result["messages"][-1].content.lower()
+    assert "private provider detail" not in result["messages"][-1].content
+
+
+@pytest.mark.anyio
+async def test_provider_failure_after_read_only_tool_does_not_repeat_the_tool(monkeypatch):
+    from agent.tools import restaurants
+
+    calls = []
+
+    async def fake_call(*args):
+        calls.append(args)
+        return SimpleNamespace(is_error=False, structured_content=[], content=[])
+
+    monkeypatch.setattr(restaurants, "call_mcp_tool", fake_call)
+    timeout_type = type("APITimeoutError", (Exception,), {"__module__": "groq"})
+
+    class ContinueUnavailableModel(FakeChatModel):
+        async def ainvoke(self, messages, config=None):
+            self.configs.append(config)
+            self.inputs.append(messages)
+            if len(self.configs) == 1:
+                return AIMessage(content="", tool_calls=[{
+                    "type": "tool_call", "name": "search_restaurants",
+                    "args": {"city": "Pune"}, "id": "read-once",
+                }])
+            raise timeout_type("private provider detail")
+
+    result = await create_agent_graph(model=ContinueUnavailableModel([])).ainvoke(
+        {"messages": [HumanMessage(content="Find restaurants in Pune")]},
+        config={"configurable": {
+            "mcp_url": "http://localhost:8001/mcp", "authorization": "Bearer isolated-test",
+            "supported_cities": ("Pune",),
+        }},
+    )
+
+    assert len(calls) == 1
+    assert "temporarily unavailable" in result["messages"][-1].content
+    assert "private provider detail" not in result["messages"][-1].content
+    assert MAX_MODEL_CALLS_PER_TURN + MAX_TOOL_ROUNDS_PER_TURN < GRAPH_RECURSION_LIMIT
+
+
+@pytest.mark.anyio
+async def test_repeated_cart_mutation_fails_closed_without_second_mcp_call(monkeypatch):
+    import json
+    from agent.tools import cart
+
+    calls = []
+
+    async def fake_call(*args):
+        calls.append(args)
+        return SimpleNamespace(
+            is_error=False,
+            structured_content={
+                "id": str(uuid4()), "user_id": str(uuid4()), "restaurant_id": "R001",
+                "status": "active", "version": 1,
+                "items": [{"id": str(uuid4()), "dish_id": "D0001", "quantity": 1, "unit_price": "2"}],
+                "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                "subtotal": "2", "validation_warnings": [],
+            },
+            content=[],
+        )
+
+    monkeypatch.setattr(cart, "call_mcp_tool", fake_call)
+    search_result = [{"id": "R001", "name": "Leaf", "city": "Pune", "cuisine": "Indian",
+                      "rating": "4.2", "price_band": 2, "is_open": True, "open_hours": "10-22"}]
+    menu_result = {"restaurant": {"id": "R001", "name": "Leaf", "city": "Pune"},
+                   "dishes": [{"id": "D0001", "restaurant_id": "R001", "name": "Paneer Tikka"}]}
+    state = {"messages": [
+        HumanMessage(content="Find restaurants in Pune. Add Paneer Tikka to my food cart."),
+        AIMessage(content="", tool_calls=[{"type": "tool_call", "name": "search_restaurants",
+                                            "args": {"city": "Pune"}, "id": "search-evidence"}]),
+        ToolMessage(content=json.dumps(search_result), tool_call_id="search-evidence", name="search_restaurants"),
+        AIMessage(content="", tool_calls=[{"type": "tool_call", "name": "get_menu",
+                                            "args": {"restaurant_id": "R001"}, "id": "menu-evidence"}]),
+        ToolMessage(content=json.dumps(menu_result), tool_call_id="menu-evidence", name="get_menu"),
+    ]}
+    add_args = {"dish_id": "D0001", "quantity": 1}
+    model = FakeChatModel([
+        AIMessage(content="", tool_calls=[{"type": "tool_call", "name": "add_to_cart",
+                                            "args": add_args, "id": "first-add"}]),
+        AIMessage(content="", tool_calls=[{"type": "tool_call", "name": "add_to_cart",
+                                            "args": add_args, "id": "duplicate-add"}]),
+    ])
+    graph = create_agent_graph(model=model)
+
+    with pytest.raises(GraphSafetyStopError):
+        await graph.ainvoke(state, config={
+            "configurable": {"mcp_url": "http://localhost:8001/mcp", "authorization": "Bearer isolated-test",
+                             "supported_cities": ("Pune",)}
+        })
+
+    assert len(calls) == 1
 
 
 @pytest.mark.anyio

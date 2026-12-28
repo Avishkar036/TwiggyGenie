@@ -20,6 +20,18 @@ _APPROVAL_GATE_REASONS = frozenset({
     "session_claim_conflict",
     "session_version_conflict",
 })
+_GRAPH_TERMINATION_REASONS = frozenset({
+    "model_call_limit",
+    "tool_round_limit",
+    "tool_call_limit",
+    "repeated_tool_call",
+    "malformed_tool_response",
+    "unsupported_tool_call",
+    "empty_model_response",
+    "provider_unavailable",
+    "provider_unavailable_after_read_only_tool",
+    "mutation_bound_fail_closed",
+})
 
 
 @dataclass(slots=True)
@@ -50,6 +62,24 @@ def emit_chat_stage(stage: str) -> None:
         "agent_chat_diagnostic correlation_id=%s event=stage stage=%s commerce_mutation_confirmed=%s finalization_committed=%s",
         context.correlation_id,
         stage,
+        str(context.commerce_mutation_confirmed).lower(),
+        str(context.finalization_committed).lower(),
+    )
+
+
+def emit_graph_termination(reason_code: str, *, model_calls: int, tool_calls: int) -> None:
+    """Emit bounded counters and an allowlisted stop reason, without request data."""
+    context = _CURRENT.get()
+    if context is None or reason_code not in _GRAPH_TERMINATION_REASONS:
+        return
+    if not (0 <= model_calls <= 16 and 0 <= tool_calls <= 32):
+        return
+    _logger.info(
+        "agent_chat_diagnostic correlation_id=%s event=graph_termination reason_code=%s model_calls=%d tool_calls=%d commerce_mutation_confirmed=%s finalization_committed=%s",
+        context.correlation_id,
+        reason_code,
+        model_calls,
+        tool_calls,
         str(context.commerce_mutation_confirmed).lower(),
         str(context.finalization_committed).lower(),
     )

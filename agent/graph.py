@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Any, Literal
 import re
 import json
@@ -14,7 +16,7 @@ from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 
 from agent.model import get_chat_model
-from agent.chat_diagnostics import emit_chat_stage
+from agent.chat_diagnostics import emit_chat_stage, emit_graph_termination
 from agent.discovery_fallback import analyze_restaurant_discovery, format_restaurant_results
 from agent.order_action_policy import HIGH_VALUE_ACK_PHRASE, ORDER_APPROVAL_PHRASE
 from agent.tools import AGENT_TOOLS
@@ -49,12 +51,39 @@ if set(CHAT_TOOL_NAMES) & BLOCKED_TOOLS or any(name not in _TOOLS_BY_NAME for na
     raise RuntimeError("Conversational tool configuration is invalid.")
 EXECUTABLE_TOOLS = [_TOOLS_BY_NAME[name] for name in CHAT_TOOL_NAMES]
 GRAPH_RECURSION_LIMIT = 12
+MAX_MODEL_CALLS_PER_TURN = 6
+MAX_TOOL_ROUNDS_PER_TURN = 5
+MAX_TOOL_CALLS_PER_TURN = 10
+_BOUNDED_RESPONSE = (
+    "I couldn't safely finish this request within the available steps. "
+    "No additional tool call was made. Please narrow the request and try again."
+)
 DEFAULT_SUPPORTED_CITIES = ("Bengaluru", "Chennai", "Delhi", "Hyderabad", "Mumbai", "Pune")
 MISSING_TRUSTED_LOCATION_MESSAGE = "Set a validated delivery point on your profile before requesting an order preview."
 PLACEMENT_APPROVAL_REQUIRED_MESSAGE = "A clear customer confirmation of this preview is required before placement."
 _ORDER_STATUSES = frozenset({
     "PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"
 })
+
+
+class GraphSafetyStopError(RuntimeError):
+    """Fail-closed stop after a side-effecting tool was attempted in a bounded turn."""
+
+
+def _tool_signature(call: Any) -> tuple[str, str] | None:
+    if not isinstance(call, dict):
+        return None
+    name = call.get("name")
+    args = call.get("args")
+    call_id = call.get("id")
+    if (not isinstance(name, str) or name not in CHAT_TOOL_NAMES
+            or not isinstance(args, dict) or not isinstance(call_id, str) or not call_id.strip()):
+        return None
+    try:
+        serialized = json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    except (TypeError, ValueError):
+        return None
+    return name, serialized
 
 
 def _order_action_assistant_message(tool_name: str, message: Any) -> str:
@@ -315,6 +344,19 @@ class ConversationState(MessagesState, total=False):
     conversation_stage: Literal["gathering", "clarification", "tool_use", "responding"]
 
 
+@dataclass(slots=True)
+class _GraphRunState:
+    model_calls: int = 0
+    tool_rounds: int = 0
+    tool_calls: int = 0
+    seen_tool_signatures: set[tuple[str, str]] = field(default_factory=set)
+    mutation_attempted: bool = False
+    placement_attempted: bool = False
+
+
+_CURRENT_GRAPH_RUN: ContextVar[_GraphRunState | None] = ContextVar("agent_graph_run", default=None)
+
+
 class BoundedAgentGraph:
     """Minimal invoke-only facade that prevents callers raising the graph cap."""
 
@@ -331,10 +373,25 @@ class BoundedAgentGraph:
         return bounded
 
     async def ainvoke(self, input: Any, config: RunnableConfig | None = None, **kwargs: Any) -> Any:
-        return await self.__graph.ainvoke(input, config=self._config(config), **kwargs)
+        token = _CURRENT_GRAPH_RUN.set(_GraphRunState())
+        try:
+            return await self.__graph.ainvoke(input, config=self._config(config), **kwargs)
+        finally:
+            _CURRENT_GRAPH_RUN.reset(token)
 
     def invoke(self, input: Any, config: RunnableConfig | None = None, **kwargs: Any) -> Any:
-        return self.__graph.invoke(input, config=self._config(config), **kwargs)
+        token = _CURRENT_GRAPH_RUN.set(_GraphRunState())
+        try:
+            return self.__graph.invoke(input, config=self._config(config), **kwargs)
+        finally:
+            _CURRENT_GRAPH_RUN.reset(token)
+
+
+def _current_graph_run() -> _GraphRunState:
+    run = _CURRENT_GRAPH_RUN.get()
+    if run is None:
+        raise RuntimeError("Graph invocation state is unavailable.")
+    return run
 
 
 def _supported_cities(config: RunnableConfig) -> tuple[str, ...]:
@@ -473,8 +530,36 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
     chat_model = model if model is not None else get_chat_model()
     bound_model = chat_model.bind_tools(EXECUTABLE_TOOLS)
     tool_node = ToolNode(EXECUTABLE_TOOLS, handle_tool_errors=True)
-    model_call_count = 0
-    placement_attempted = False
+
+    def bounded_stop(reason_code: str) -> dict[str, Any]:
+        run = _current_graph_run()
+        emit_graph_termination(reason_code, model_calls=run.model_calls, tool_calls=run.tool_calls)
+        if run.mutation_attempted:
+            emit_graph_termination(
+                "mutation_bound_fail_closed", model_calls=run.model_calls, tool_calls=run.tool_calls
+            )
+            raise GraphSafetyStopError("Graph stopped after a side-effecting action reached its safety bound.")
+        return {
+            "messages": [AIMessage(content=_BOUNDED_RESPONSE)],
+            "missing_required_information": [],
+            "pending_clarification_question": None,
+            "conversation_stage": "responding",
+        }
+
+    def internal_tool_message(name: str, args: dict[str, Any]) -> AIMessage:
+        """Count a server-authorized deterministic tool call in this run's budget."""
+        run = _current_graph_run()
+        call_id = str(uuid4())
+        signature = _tool_signature({"name": name, "args": args, "id": call_id})
+        if (signature is None or run.tool_rounds >= MAX_TOOL_ROUNDS_PER_TURN
+                or run.tool_calls >= MAX_TOOL_CALLS_PER_TURN):
+            return AIMessage(content=_BOUNDED_RESPONSE)
+        run.tool_rounds += 1
+        run.tool_calls += 1
+        run.seen_tool_signatures.add(signature)
+        return AIMessage(content="", tool_calls=[{
+            "type": "tool_call", "id": call_id, "name": name, "args": args,
+        }])
 
     def clarification(state: ConversationState, config: RunnableConfig) -> tuple[str | None, str | None]:
         supported_cities = _supported_cities(config)
@@ -514,10 +599,12 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
         return None, resolved
 
     async def call_model(state: ConversationState, config: RunnableConfig) -> dict[str, Any]:
-        nonlocal model_call_count
-        if model_call_count:
+        run = _current_graph_run()
+        if run.model_calls:
             emit_chat_stage("model_continuation")
-        model_call_count += 1
+        if run.model_calls >= MAX_MODEL_CALLS_PER_TURN:
+            return bounded_stop("model_call_limit")
+        run.model_calls += 1
         latest_message = state.get("messages", [])[-1] if state.get("messages") else None
         configurable = config.get("configurable", {})
         configurable = configurable if isinstance(configurable, dict) else {}
@@ -571,12 +658,7 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
                     "conversation_stage": "clarification",
                 }
             return {
-                "messages": [AIMessage(content="", tool_calls=[{
-                    "type": "tool_call",
-                    "id": str(uuid4()),
-                    "name": trusted_action,
-                    "args": {"order_id": trusted_order_id},
-                }])],
+                "messages": [internal_tool_message(trusted_action, {"order_id": trusted_order_id})],
                 "current_user_intent": trusted_action,
                 "missing_required_information": [],
                 "pending_clarification_question": None,
@@ -636,12 +718,9 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
                     }
         if configurable.get("trusted_high_value_preview_acknowledged") is True:
             return {
-                "messages": [AIMessage(content="", tool_calls=[{
-                    "type": "tool_call",
-                    "id": str(uuid4()),
-                    "name": "preview_order",
-                    "args": {"delivery_latitude": 0, "delivery_longitude": 0},
-                }])],
+                "messages": [internal_tool_message(
+                    "preview_order", {"delivery_latitude": 0, "delivery_longitude": 0}
+                )],
                 "missing_required_information": [],
                 "pending_clarification_question": None,
                 "conversation_stage": "tool_use",
@@ -651,12 +730,7 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
             # customer message and this session's private, live confirmation. Do not
             # delegate the irreversible action decision back to the model.
             return {
-                "messages": [AIMessage(content="", tool_calls=[{
-                    "type": "tool_call",
-                    "id": str(uuid4()),
-                    "name": "place_order",
-                    "args": {},
-                }])],
+                "messages": [internal_tool_message("place_order", {})],
                 "missing_required_information": [],
                 "pending_clarification_question": None,
                 "conversation_stage": "tool_use",
@@ -711,24 +785,67 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
         try:
             response = await bound_model.ainvoke(messages)
         except Exception as exc:
-            # Only the first model call for a turn can be replaced by the
-            # bounded read-only path. A continuation failure after a tool call
-            # remains uncertain and is never replayed here.
-            if model_call_count != 1 or not _is_model_availability_failure(exc):
+            if not _is_model_availability_failure(exc):
                 raise
-            fallback = await _run_deterministic_discovery_fallback(
-                state, config, reason="groq_unavailable", allow_clarification=True
+            if run.mutation_attempted:
+                # A provider failure after a possible write must remain an
+                # uncertain turn; never replay a tool or claim completion.
+                raise
+            if run.model_calls == 1:
+                fallback = await _run_deterministic_discovery_fallback(
+                    state, config, reason="groq_unavailable", allow_clarification=True
+                )
+                if fallback is not None:
+                    return fallback
+                # Do not turn a stateful or unsupported request into a generic
+                # success response when no deterministic read-only fallback fits.
+                raise
+            emit_graph_termination(
+                "provider_unavailable_after_read_only_tool" if run.tool_calls else "provider_unavailable",
+                model_calls=run.model_calls,
+                tool_calls=run.tool_calls,
             )
-            if fallback is None:
-                raise
-            return fallback
+            return {
+                "messages": [AIMessage(content=(
+                    "Live AI is temporarily unavailable. No further tool call was made. "
+                    "Please try again with a new request."
+                ))],
+                "missing_required_information": [],
+                "pending_clarification_question": None,
+                "conversation_stage": "responding",
+            }
         details = dict(state.get("known_request_details", {}))
         if resolved_city:
             details["city"] = resolved_city
         missing = list(state.get("missing_required_information", []))
         if resolved_city and "city" in missing:
             missing.remove("city")
-        if response.tool_calls:
+        invalid_tool_calls = getattr(response, "invalid_tool_calls", None)
+        if invalid_tool_calls:
+            return bounded_stop("malformed_tool_response")
+        response_tool_calls = getattr(response, "tool_calls", None)
+        if response_tool_calls:
+            if not isinstance(response_tool_calls, list):
+                return bounded_stop("malformed_tool_response")
+            signatures = [_tool_signature(call) for call in response_tool_calls]
+            call_ids = [call.get("id") for call in response_tool_calls if isinstance(call, dict)]
+            if (any(signature is None for signature in signatures)
+                    or len(call_ids) != len(response_tool_calls)
+                    or len(set(call_ids)) != len(call_ids)):
+                return bounded_stop("unsupported_tool_call")
+            typed_signatures = [signature for signature in signatures if signature is not None]
+            if len(set(typed_signatures)) != len(typed_signatures) or any(
+                signature in run.seen_tool_signatures for signature in typed_signatures
+            ):
+                return bounded_stop("repeated_tool_call")
+            if (run.tool_rounds >= MAX_TOOL_ROUNDS_PER_TURN
+                    or run.tool_calls + len(typed_signatures) > MAX_TOOL_CALLS_PER_TURN):
+                return bounded_stop(
+                    "tool_round_limit" if run.tool_rounds >= MAX_TOOL_ROUNDS_PER_TURN else "tool_call_limit"
+                )
+            run.tool_rounds += 1
+            run.tool_calls += len(typed_signatures)
+            run.seen_tool_signatures.update(typed_signatures)
             selected = response.tool_calls[0]
             if isinstance(selected.get("args"), dict):
                 # Only conversational fields are retained in structured state.
@@ -747,7 +864,7 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
                 "pending_clarification_question": None,
                 "conversation_stage": "tool_use",
             }
-        if model_call_count == 1:
+        if run.model_calls == 1:
             # A canonical read-only search that the model answered without
             # retrieving catalog data is also safe to ground deterministically.
             fallback = await _run_deterministic_discovery_fallback(
@@ -756,6 +873,8 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
             if fallback is not None:
                 return fallback
         question = response.content.strip() if isinstance(response.content, str) else ""
+        if not question:
+            return bounded_stop("empty_model_response")
         if question.endswith("?"):
             return {"messages": [response], "known_request_details": details,
                     "missing_required_information": missing,
@@ -765,7 +884,7 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
                 "pending_clarification_question": None, "conversation_stage": "responding"}
 
     async def guarded_tools(state: ConversationState, config: RunnableConfig) -> dict[str, Any]:
-        nonlocal placement_attempted
+        run = _current_graph_run()
         calls = state["messages"][-1].tool_calls
         cfg = config.get("configurable", {})
         cfg = cfg if isinstance(cfg, dict) else {}
@@ -819,7 +938,7 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
                 place_calls.append(call)
                 if len(calls) != 1:
                     reason = "Order placement must be the only action in this chat turn."
-                elif placement_attempted:
+                elif run.placement_attempted:
                     reason = "This chat turn cannot retry an order placement."
                 elif cfg.get("trusted_order_placement_approved") is not True:
                     reason = PLACEMENT_APPROVAL_REQUIRED_MESSAGE
@@ -829,7 +948,7 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
                     # The tool reads this ID from private server configuration;
                     # model arguments are discarded before any tool invocation.
                     call["args"] = {}
-                    placement_attempted = True
+                    run.placement_attempted = True
             elif name == "search_restaurants":
                 supplied = args.get("city")
                 if expected_city is None:
@@ -859,6 +978,9 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
             for call in place_calls:
                 call["args"] = {}
             return {"messages": errors}
+        if any(call.get("name") in {"add_to_cart", "preview_order", "place_order", "track_order", "cancel_order"}
+               for call in calls):
+            run.mutation_attempted = True
         result = await tool_node.ainvoke(state, config=config)
         emit_chat_stage("after_tool_result")
         for call in preview_calls:
