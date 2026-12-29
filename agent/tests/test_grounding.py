@@ -4,8 +4,8 @@ import json
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from agent.grounding import (GROUNDING_FALLBACK, confirmed_cart_update_summary, grounding_issue,
-                             verified_menu_evidence)
+from agent.grounding import (GROUNDING_FALLBACK, confirmed_cart_update_summary,
+                             grounded_read_only_summary, grounding_issue, verified_menu_evidence)
 from agent.graph import create_agent_graph
 
 
@@ -95,6 +95,111 @@ def test_generic_menu_summary_requires_a_successful_current_menu() -> None:
     ) == "unknown_allergen_claim"
 
 
+class _OneResponseModel:
+    def __init__(self, response: str) -> None:
+        self.response = response
+
+    def bind_tools(self, _tools):
+        return self
+
+    async def ainvoke(self, _messages, config=None):
+        del config
+        return AIMessage(content=self.response)
+
+
+def test_grounding_rejection_uses_current_verified_restaurant_search_result() -> None:
+    messages = [
+        HumanMessage(content="Show vegetarian restaurants in Pune."),
+        AIMessage(content="", tool_calls=[{
+            "name": "search_restaurants",
+            "args": {"city": "Pune", "veg_available": True},
+            "id": "search-current",
+        }]),
+        ToolMessage(content=json.dumps({"result": [
+            {"id": "R901", "name": "Fictional Sprout Kitchen", "city": "Pune"},
+            {"id": "R902", "name": "Imaginary Tiffin Workshop", "city": "Pune"},
+        ]}), tool_call_id="search-current", name="search_restaurants"),
+    ]
+    model_text = (
+        "Fictional Sprout Kitchen and Imaginary Tiffin Workshop are vegetarian. "
+        "Both also offer INR 99 meals."
+    )
+    assert grounding_issue(model_text, messages) == "unsupported_price_claim"
+
+    import asyncio
+
+    result = asyncio.run(create_agent_graph(model=_OneResponseModel(model_text)).ainvoke({
+        "messages": messages,
+    }))
+    assert result["messages"][-1].content == (
+        "Vegetarian restaurants matching your search in Pune: "
+        "Fictional Sprout Kitchen (Pune); Imaginary Tiffin Workshop (Pune)."
+    )
+    assert "INR 99" not in result["messages"][-1].content
+
+
+def test_grounding_rejection_uses_verified_menu_details_and_logs_reason_safely(caplog) -> None:
+    from agent.chat_diagnostics import ChatDiagnosticContext, bind_chat_diagnostics, reset_chat_diagnostics
+
+    messages = [
+        HumanMessage(content=(
+            "Show the vegetarian menu for Sage Leaf (R001), including prices and preparation times."
+        )),
+        AIMessage(content="", tool_calls=[{
+            "name": "get_menu", "args": {"restaurant_id": "R001", "veg_type": "veg"}, "id": "menu-current",
+        }]),
+        ToolMessage(content=json.dumps({"result": {
+            "restaurant": {"id": "R001", "name": "Sage Leaf", "city": "Pune"},
+            "dishes": [{
+                "id": "D0001", "restaurant_id": "R001", "name": "Paneer Tikka",
+                "veg_type": "veg", "jain_friendly": True, "spice_level": 1,
+                "allergens": ["dairy"], "price": "210.00", "prep_minutes": 15,
+            }],
+        }}), tool_call_id="menu-current", name="get_menu"),
+    ]
+    model_text = (
+        "Paneer Tikka costs INR 999 and takes 99 minutes to prepare. "
+        "It is peanut-safe. PRIVATE_MODEL_SENTINEL"
+    )
+    assert grounding_issue(model_text, messages) == "unsupported_price_claim"
+
+    import asyncio
+
+    caplog.set_level("INFO", logger="agent.chat_diagnostics")
+    token = bind_chat_diagnostics(ChatDiagnosticContext(correlation_id="grounding-test"))
+    try:
+        result = asyncio.run(create_agent_graph(model=_OneResponseModel(model_text)).ainvoke({
+            "messages": messages,
+        }))
+    finally:
+        reset_chat_diagnostics(token)
+    summary = result["messages"][-1].content
+    assert summary == "Verified vegetarian menu for Sage Leaf (Pune): Paneer Tikka — INR 210.00, 15 minutes."
+    assert "999" not in summary and "peanut-safe" not in summary
+    assert "reason_code=unsupported_price_claim" in caplog.text
+    assert "PRIVATE_MODEL_SENTINEL" not in caplog.text
+    assert "INR 999" not in caplog.text
+
+
+def test_nested_mcp_wrappers_do_not_create_unverified_menu_evidence() -> None:
+    messages = [
+        HumanMessage(content="Show the menu for Sage Leaf."),
+        AIMessage(content="", tool_calls=[{
+            "name": "get_menu", "args": {"restaurant_id": "R001"}, "id": "menu-nested",
+        }]),
+        ToolMessage(content=json.dumps({"result": {
+            "restaurant": {"id": "R999", "name": "Other Kitchen", "city": "Pune"},
+            "dishes": [{
+                "id": "D0001", "restaurant_id": "R999", "name": "Paneer Tikka",
+                "veg_type": "veg", "jain_friendly": True, "spice_level": 1,
+                "allergens": ["dairy"], "price": "210.00", "prep_minutes": 15,
+            }],
+        }}), tool_call_id="menu-nested", name="get_menu"),
+    ]
+    assert verified_menu_evidence(messages) == ()
+    assert grounded_read_only_summary(messages) is None
+
+
 def test_menu_price_and_prep_facts_are_matched_to_nearest_verified_dish() -> None:
     messages = _menu_history()
     menu = json.loads(messages[-1].content)
@@ -111,6 +216,15 @@ def test_menu_price_and_prep_facts_are_matched_to_nearest_verified_dish() -> Non
         messages,
     ) is None
     assert grounding_issue("Paneer Tikka costs INR 999.", messages) == "unsupported_price_claim"
+
+
+def test_menu_prices_and_preparation_times_are_not_mistaken_for_an_extra_dish() -> None:
+    messages = _menu_history()
+    assert grounding_issue(
+        "Here is the vegetarian menu for Sage Leaf, including prices and preparation times: "
+        "Paneer Tikka costs INR 210 and takes 15 minutes.",
+        messages,
+    ) is None
 
 
 def test_cart_view_summary_must_match_current_commerce_snapshot() -> None:

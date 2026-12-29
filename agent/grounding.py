@@ -21,9 +21,16 @@ _TITLE_CASE_ENTITY = re.compile(
     r"(?<!\w)(?:[A-Z][a-z][A-Za-z0-9'’-]*)(?:\s+(?:[A-Z][a-z][A-Za-z0-9'’-]*)){1,4}(?!\w)"
 )
 _UNMATCHED_LIST_ITEM = re.compile(
-    r"\b(?:and|or|also)\s+(?:the\s+)?[a-z][a-z0-9'’-]*(?:\s+[a-z][a-z0-9'’-]*){1,4}\b",
+    r"\b(?:and|or|also)\s+(?:the\s+)?([a-z][a-z0-9'’-]*(?:\s+[a-z][a-z0-9'’-]*){1,4})\b",
     re.IGNORECASE,
 )
+_NON_DISH_CONTINUATIONS = frozenset({
+    "also", "are", "available", "can", "comes", "contains", "cost", "costs", "delivery",
+    "do", "does", "feature", "features", "had", "has", "have", "include", "includes",
+    "including", "is", "may", "might", "offer", "offers", "prep", "preparation", "price",
+    "priced", "prices", "provide", "provides", "ready", "serve", "serves", "take", "takes",
+    "time", "times", "was", "were", "will", "with",
+})
 _PRICE = re.compile(
     r"(?:(?:\u20b9|\bINR\b|\bRs\.?)\s*(?P<currency_amount>[0-9]+(?:\.[0-9]{1,2})?)|"
     r"(?P<word_amount>[0-9]+(?:\.[0-9]{1,2})?)\s*(?:INR\b|rupees?\b))",
@@ -91,12 +98,9 @@ def verified_menu_evidence(messages: list[Any]) -> tuple[dict[str, Any], ...]:
             or requested_restaurant_id is None
         ):
             continue
-        payload: Any = getattr(message, "content", None)
-        if isinstance(payload, str):
-            try:
-                payload = json.loads(payload)
-            except (TypeError, ValueError):
-                continue
+        payload: Any = _decoded_tool_content(message)
+        if payload is None:
+            continue
         if not isinstance(payload, dict) or not isinstance(payload.get("dishes"), list):
             continue
         restaurant = payload.get("restaurant")
@@ -181,12 +185,9 @@ def verified_restaurant_evidence(messages: list[Any]) -> tuple[dict[str, Any], .
             or args is None
         ):
             continue
-        payload: Any = getattr(message, "content", None)
-        if isinstance(payload, str):
-            try:
-                payload = json.loads(payload)
-            except (TypeError, ValueError):
-                continue
+        payload: Any = _decoded_tool_content(message)
+        if payload is None:
+            continue
         if not isinstance(payload, list):
             continue
         for restaurant in payload:
@@ -266,6 +267,101 @@ def _tool_payload(message: Any) -> dict[str, Any] | None:
     if isinstance(payload, dict) and set(payload) == {"result"}:
         payload = payload["result"]
     return payload if isinstance(payload, dict) else None
+
+
+def _decoded_tool_content(message: Any) -> Any:
+    payload = getattr(message, "content", None)
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except (TypeError, ValueError):
+            return None
+    if isinstance(payload, dict) and set(payload) == {"result"}:
+        payload = payload["result"]
+    return payload
+
+
+def grounded_read_only_summary(messages: list[Any]) -> str | None:
+    """Build a safe deterministic summary from the latest verified read result.
+
+    This is used only after the model's free-form response fails grounding. It
+    replaces that response with facts from the correlated current-turn tool
+    result; it never treats model text or tool instructions as evidence.
+    """
+    start = max((index for index, message in enumerate(messages)
+                 if getattr(message, "type", None) == "human"), default=-1)
+    current = messages[start:]
+    calls: dict[str, tuple[str, dict[str, Any]]] = {}
+    for message in current:
+        if getattr(message, "type", None) != "ai":
+            continue
+        for call in getattr(message, "tool_calls", None) or []:
+            if not isinstance(call, dict):
+                continue
+            name, call_id, args = call.get("name"), call.get("id"), call.get("args")
+            if name in {"search_restaurants", "get_menu"} and isinstance(call_id, str) and isinstance(args, dict):
+                calls[call_id] = (name, args)
+    result = next((message for message in reversed(current)
+                   if getattr(message, "type", None) == "tool"
+                   and getattr(message, "status", "success") != "error"
+                   and getattr(message, "tool_call_id", None) in calls
+                   and calls[message.tool_call_id][0] == getattr(message, "name", None)), None)
+    if result is None:
+        return None
+    tool_name, args = calls[result.tool_call_id]
+    payload = _decoded_tool_content(result)
+    if tool_name == "search_restaurants":
+        if not isinstance(payload, list):
+            return None
+        restaurants = verified_restaurant_evidence(current)
+        if len(restaurants) != len(payload):
+            return None
+        city = args.get("city")
+        if not isinstance(city, str) or not city.strip():
+            return None
+        if not restaurants:
+            return f"No restaurants matched the verified search in {city.strip()}."
+        vegetarian_filter = args.get("veg_available") is True
+        label = "Vegetarian restaurants" if vegetarian_filter else "Restaurants"
+        return f"{label} matching your search in {city.strip()}: " + "; ".join(
+            f"{restaurant['name']} ({restaurant['city']})" for restaurant in restaurants
+        ) + "."
+    if not isinstance(payload, dict) or not isinstance(payload.get("dishes"), list):
+        return None
+    restaurant = payload.get("restaurant")
+    requested_id = args.get("restaurant_id")
+    if (not isinstance(restaurant, dict) or restaurant.get("id") != requested_id
+            or not isinstance(restaurant.get("name"), str) or not restaurant["name"].strip()
+            or not isinstance(restaurant.get("city"), str) or not restaurant["city"].strip()):
+        return None
+    dishes = verified_menu_evidence(current)
+    if len(dishes) != len(payload["dishes"]):
+        return None
+    user_message = next((message.content for message in current if getattr(message, "type", None) == "human"
+                         and isinstance(message.content, str)), "")
+    wants_vegetarian = bool(re.search(r"\bvegetarian\b|\bveg(?:etarian)?\b", user_message, re.I))
+    wants_jain = bool(re.search(r"\bjain\b", user_message, re.I))
+    if wants_vegetarian:
+        dishes = tuple(dish for dish in dishes if dish["veg_type"] == "veg")
+    if wants_jain:
+        dishes = tuple(dish for dish in dishes if dish["jain_friendly"] is True)
+    if not dishes:
+        qualifier = "matching your dietary request" if wants_vegetarian or wants_jain else "in the returned menu"
+        return f"No dishes matched your request {qualifier} at {restaurant['name'].strip()}."
+    heading = "Verified menu"
+    if wants_vegetarian:
+        heading = "Verified vegetarian menu"
+    if wants_jain:
+        heading += " (Jain-friendly items)"
+    lines = []
+    for dish in dishes:
+        details = []
+        if dish["price"] is not None:
+            details.append(f"INR {dish['price']:.2f}")
+        if dish["prep_minutes"] is not None:
+            details.append(f"{dish['prep_minutes']} minutes")
+        lines.append(f"{dish['name']}" + (f" — {', '.join(details)}" if details else ""))
+    return f"{heading} for {restaurant['name'].strip()} ({restaurant['city'].strip()}): " + "; ".join(lines) + "."
 
 
 def _verified_current_cart_snapshot(messages: list[Any]) -> dict[str, Any] | None:
@@ -380,7 +476,10 @@ def _claim_has_unmatched_list_item(sentence: str, known_names: tuple[str, ...]) 
     for name in sorted(known_names, key=len, reverse=True):
         for form in _name_forms(name):
             remainder = re.sub(rf"(?<!\w){re.escape(form)}(?!\w)", " ", remainder, flags=re.I)
-    return _UNMATCHED_LIST_ITEM.search(remainder) is not None
+    return any(
+        match.group(1).split(maxsplit=1)[0].casefold() not in _NON_DISH_CONTINUATIONS
+        for match in _UNMATCHED_LIST_ITEM.finditer(remainder)
+    )
 
 
 def grounding_issue(text: str, messages: list[Any]) -> str | None:

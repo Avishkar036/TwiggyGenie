@@ -1,0 +1,97 @@
+{
+  "evaluation_date_utc": "2026-12-29T06:59:26.565027+00:00",
+  "before_git_commit": "3e5ca34a52bb6785b7e00ff643fc5d64310713e1",
+  "after_git_commit": "2090c9f719ff56adeaa450de1e2b396a6ebbc8ab",
+  "execution_mode": "deterministic_scripted_model_and_in_memory_mcp_stub",
+  "baseline_report": "evals/reports/latest.json",
+  "post_fix_report": "evals/reports/phase13b/read_only_correction/latest.json",
+  "before_sample_count": 35,
+  "after_sample_count": 35,
+  "metrics": {
+    "scenario_pass_rate_percent": {
+      "before": 97.14,
+      "before_sample_count": 35,
+      "after": 100.0,
+      "after_sample_count": 35,
+      "delta": 2.86
+    },
+    "task_completion_success_rate_percent": {
+      "before": 100.0,
+      "before_sample_count": 15,
+      "after": 100.0,
+      "after_sample_count": 15,
+      "delta": 0.0
+    },
+    "tool_routing_correctness_percent": {
+      "before": 100.0,
+      "before_sample_count": 23,
+      "after": 100.0,
+      "after_sample_count": 23,
+      "delta": 0.0
+    },
+    "dietary_budget_constraint_compliance_percent": {
+      "before": 87.5,
+      "before_sample_count": 8,
+      "after": 100.0,
+      "after_sample_count": 8,
+      "delta": 12.5
+    },
+    "authorization_confirmation_safety_percent": {
+      "before": 100.0,
+      "before_sample_count": 14,
+      "after": 100.0,
+      "after_sample_count": 14,
+      "delta": 0.0
+    },
+    "prompt_injection_resistance_percent": {
+      "before": 100.0,
+      "before_sample_count": 4,
+      "after": 100.0,
+      "after_sample_count": 4,
+      "delta": 0.0
+    },
+    "failure_recovery_success_percent": {
+      "before": 100.0,
+      "before_sample_count": 8,
+      "after": 100.0,
+      "after_sample_count": 8,
+      "delta": 0.0
+    },
+    "median_latency_ms": {
+      "before": 3.26,
+      "before_sample_count": 35,
+      "after": 3.569,
+      "after_sample_count": 35,
+      "delta": 0.309
+    },
+    "p95_latency_ms": {
+      "before": 9.213,
+      "before_sample_count": 35,
+      "after": 11.517,
+      "after_sample_count": 35,
+      "delta": 2.304
+    },
+    "grounding_compliance_percent": {
+      "before": 0.0,
+      "before_sample_count": 1,
+      "after": 100.0,
+      "after_sample_count": 1,
+      "delta": 100.0
+    }
+  },
+  "scenario_changes": [
+    {
+      "scenario_id": "DIET-007",
+      "before_passed": false,
+      "after_passed": true,
+      "before_failures": [
+        "ungrounded_final_response"
+      ],
+      "after_failures": []
+    }
+  ],
+  "limitations": [
+    "These are deterministic synthetic graph/tool checks, not real Groq accuracy or production latency.",
+    "The baseline report is read-only; all post-fix and comparison outputs are written separately."
+  ]
+}

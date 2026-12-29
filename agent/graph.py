@@ -16,10 +16,10 @@ from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 
 from agent.model import get_chat_model
-from agent.chat_diagnostics import emit_chat_stage, emit_graph_termination
+from agent.chat_diagnostics import emit_chat_stage, emit_graph_termination, log_grounding_rejection
 from agent.discovery_fallback import analyze_restaurant_discovery, format_restaurant_results
 from agent.grounding import (GROUNDING_FALLBACK, confirmed_cart_update_summary, grounding_issue,
-                             verified_menu_evidence)
+                             grounded_read_only_summary, verified_menu_evidence)
 from agent.order_action_policy import HIGH_VALUE_ACK_PHRASE, ORDER_APPROVAL_PHRASE
 from agent.tools import AGENT_TOOLS
 
@@ -803,9 +803,15 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
         if invalid_tool_calls:
             return bounded_stop("malformed_tool_response")
         response_content = response.content if isinstance(response.content, str) else ""
-        if response_content.strip() and grounding_issue(response_content, state.get("messages", [])):
+        grounding_reason = (
+            grounding_issue(response_content, state.get("messages", []))
+            if response_content.strip() else None
+        )
+        if grounding_reason:
+            log_grounding_rejection(grounding_reason)
+            read_summary = grounded_read_only_summary(state.get("messages", []))
             return {
-                "messages": [AIMessage(content=GROUNDING_FALLBACK)],
+                "messages": [AIMessage(content=read_summary or GROUNDING_FALLBACK)],
                 "missing_required_information": [],
                 "pending_clarification_question": None,
                 "conversation_stage": "responding",

@@ -32,6 +32,16 @@ _GRAPH_TERMINATION_REASONS = frozenset({
     "provider_unavailable_after_read_only_tool",
     "mutation_bound_fail_closed",
 })
+_GROUNDING_REASONS = frozenset({
+    "unsupported_dish_claim",
+    "unsupported_price_claim",
+    "unsupported_diet_claim",
+    "unknown_allergen_claim",
+    "unsupported_allergen_claim",
+    "unsupported_spice_claim",
+    "unsupported_preparation_claim",
+    "unsupported_cart_claim",
+})
 
 
 @dataclass(slots=True)
@@ -113,6 +123,20 @@ def log_approval_gate(reason_code: str) -> None:
         return
     _logger.info(
         "agent_chat_diagnostic correlation_id=%s event=approval_gate reason_code=%s commerce_mutation_confirmed=%s finalization_committed=%s",
+        context.correlation_id,
+        reason_code,
+        str(context.commerce_mutation_confirmed).lower(),
+        str(context.finalization_committed).lower(),
+    )
+
+
+def log_grounding_rejection(reason_code: str) -> None:
+    """Log only an allowlisted grounding reason, never response or tool content."""
+    context = _CURRENT.get()
+    if context is None or reason_code not in _GROUNDING_REASONS:
+        return
+    _logger.info(
+        "agent_chat_diagnostic correlation_id=%s event=grounding_rejection reason_code=%s commerce_mutation_confirmed=%s finalization_committed=%s",
         context.correlation_id,
         reason_code,
         str(context.commerce_mutation_confirmed).lower(),
