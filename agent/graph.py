@@ -18,6 +18,7 @@ from langgraph.prebuilt import ToolNode, tools_condition
 from agent.model import get_chat_model
 from agent.chat_diagnostics import emit_chat_stage, emit_graph_termination
 from agent.discovery_fallback import analyze_restaurant_discovery, format_restaurant_results
+from agent.grounding import GROUNDING_FALLBACK, grounding_issue, verified_menu_evidence
 from agent.order_action_policy import HIGH_VALUE_ACK_PHRASE, ORDER_APPROVAL_PHRASE
 from agent.tools import AGENT_TOOLS
 
@@ -219,42 +220,10 @@ def _placement_assistant_message(payload: dict[str, Any]) -> str | None:
 
 def _menu_evidence(state: ConversationState) -> list[dict[str, Any]]:
     """Return dishes only from correlated get_menu tool results in this history."""
-    messages = state.get("messages", [])
-    menu_call_ids = {
-        (call.get("id"), call.get("args", {}).get("restaurant_id"))
-        for message in messages
-        if getattr(message, "type", None) == "ai"
-        for call in (getattr(message, "tool_calls", None) or [])
-        if isinstance(call, dict) and call.get("name") == "get_menu"
-        and isinstance(call.get("id"), str) and isinstance(call.get("args"), dict)
-        and isinstance(call.get("args", {}).get("restaurant_id"), str)
-    }
-    evidence: list[dict[str, Any]] = []
-    for message in messages:
-        matching_calls = [call for call in menu_call_ids if call[0] == getattr(message, "tool_call_id", None)]
-        if getattr(message, "type", None) != "tool" or not matching_calls:
-            continue
-        content = getattr(message, "content", None)
-        if isinstance(content, str):
-            try:
-                content = json.loads(content)
-            except (TypeError, ValueError):
-                continue
-        if not isinstance(content, dict) or not isinstance(content.get("dishes"), list):
-            continue
-        restaurant = content.get("restaurant")
-        requested_restaurant_ids = {call[1] for call in matching_calls}
-        if (not isinstance(restaurant, dict) or restaurant.get("id") not in requested_restaurant_ids
-                or not isinstance(restaurant.get("city"), str)):
-            continue
-        for dish in content["dishes"]:
-            if (isinstance(dish, dict) and isinstance(dish.get("id"), str)
-                    and re.fullmatch(r"D[0-9]{4}", dish["id"])
-                    and dish.get("restaurant_id") == restaurant["id"]
-                    and isinstance(dish.get("name"), str) and dish["name"].strip()):
-                evidence.append({"id": dish["id"], "name": dish["name"].strip(),
-                                 "city": restaurant["city"], "restaurant_id": restaurant["id"]})
-    return evidence
+    return [
+        {key: item[key] for key in ("id", "name", "city", "restaurant_id")}
+        for item in verified_menu_evidence(state.get("messages", []))
+    ]
 
 
 def _searched_restaurant_ids(state: ConversationState, expected_city: str | None) -> frozenset[str]:
@@ -823,6 +792,14 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
         invalid_tool_calls = getattr(response, "invalid_tool_calls", None)
         if invalid_tool_calls:
             return bounded_stop("malformed_tool_response")
+        response_content = response.content if isinstance(response.content, str) else ""
+        if response_content.strip() and grounding_issue(response_content, state.get("messages", [])):
+            return {
+                "messages": [AIMessage(content=GROUNDING_FALLBACK)],
+                "missing_required_information": [],
+                "pending_clarification_question": None,
+                "conversation_stage": "responding",
+            }
         response_tool_calls = getattr(response, "tool_calls", None)
         if response_tool_calls:
             if not isinstance(response_tool_calls, list):

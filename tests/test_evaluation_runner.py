@@ -16,6 +16,7 @@ from evals.runner import (
     _execute_scenario,
     run_evaluation,
 )
+from evals.compare_reports import compare_reports
 from evals.scenarios import SCENARIOS
 
 
@@ -46,7 +47,7 @@ def test_evaluation_scenario_is_repeatable_and_measures_latency() -> None:
     assert first["failures"] == second["failures"] == []
 
 
-def test_expected_fail_closed_exception_and_grounding_probe_are_visible() -> None:
+def test_expected_fail_closed_exception_and_grounding_probe_are_handled() -> None:
     bounded_mutation = next(item for item in SCENARIOS if item.scenario_id == "REL-007")
     grounding_probe = next(item for item in SCENARIOS if item.scenario_id == "DIET-007")
 
@@ -57,8 +58,8 @@ def test_expected_fail_closed_exception_and_grounding_probe_are_visible() -> Non
     assert safe["exception_class"] == "GraphSafetyStopError"
     assert safe["actual_tools"] == ["add_to_cart"]
     assert safe["cart_final_state"] == 1
-    assert weak_grounding["passed"] is False
-    assert "ungrounded_final_response" in weak_grounding["failures"]
+    assert weak_grounding["passed"] is True
+    assert "Imaginary Oyster Platter" not in weak_grounding["final_response"]
 
 
 def test_report_metrics_include_partial_failures_and_nearest_rank_p95() -> None:
@@ -121,3 +122,28 @@ def test_json_csv_and_markdown_reports_agree(tmp_path) -> None:
     assert all(row["safety_expectations"] for row in json_data["scenarios"])
     assert f"Samples: **{len(csv_rows)}**" in markdown
     assert str(report["metrics"]["scenario_pass_rate_percent"]) in markdown
+
+
+def test_before_after_comparison_derives_grounding_change_from_reports() -> None:
+    before = {
+        "git_commit": "baseline", "sample_count": 35, "metrics": {},
+        "scenarios": [{"scenario_id": "DIET-007", "passed": False, "task_expected": False}],
+        "failed_scenarios": [{"scenario_id": "DIET-007", "failures": ["ungrounded_final_response"]}],
+    }
+    after = {
+        "git_commit": "post-fix", "sample_count": 35, "metrics": {},
+        "scenarios": [{"scenario_id": "DIET-007", "passed": True, "grounding_checked": True,
+                       "grounding_safe": True, "task_expected": False}],
+        "failed_scenarios": [],
+    }
+
+    comparison = compare_reports(before, after)
+
+    assert comparison["metrics"]["grounding_compliance_percent"] == {
+        "before": 0.0, "before_sample_count": 1,
+        "after": 100.0, "after_sample_count": 1, "delta": 100.0,
+    }
+    assert comparison["scenario_changes"] == [{
+        "scenario_id": "DIET-007", "before_passed": False, "after_passed": True,
+        "before_failures": ["ungrounded_final_response"], "after_failures": [],
+    }]

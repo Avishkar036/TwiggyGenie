@@ -21,6 +21,16 @@ include the current UTC date, committed Git HEAD, synthetic fixture version,
 per-scenario pass/fail details, and locally measured latency. They are generated
 artifacts and should be regenerated when the code or scenario set changes.
 
+For Phase 13B, keep the committed Phase 13A `evals/reports/latest.json` file
+unchanged and generate a separate post-fix result and comparison:
+
+```powershell
+python -m evals.runner --output-dir evals/reports/phase13b/after
+python -m evals.compare_reports --before evals/reports/latest.json `
+  --after evals/reports/phase13b/after/latest.json `
+  --output-dir evals/reports/phase13b
+```
+
 ## Interpreting results
 
 The deterministic scripted run measures graph/tool routing and safeguards under

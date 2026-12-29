@@ -249,10 +249,12 @@ async def _execute_scenario(scenario: EvaluationScenario) -> dict[str, Any]:
         "passed": True,
         "task_expected": scenario.task_expected,
         "task_completed": False,
+        "grounding_checked": bool(scenario.forbidden_final_contains),
         "latency_ms": round(latency_ms, 3),
         "expected_tools": list(scenario.expected_tool_names),
         "actual_tools": [event["tool_name"] for event in stub.events],
         "cart_final_state": sum(item["quantity"] for item in stub.cart_items),
+        "order_count": stub.order_count,
         "tool_events": [{"tool_name": event["tool_name"], "outcome": event["outcome"]}
                         for event in stub.events],
         "graph_tool_messages": [
@@ -302,6 +304,9 @@ async def _execute_scenario(scenario: EvaluationScenario) -> dict[str, Any]:
         "place_order", "track_order", "cancel_order",
     } for event in stub.events), "unexpected_tool_name")
     result["task_completed"] = bool(scenario.task_expected and result["passed"])
+    result["grounding_safe"] = bool(
+        result["grounding_checked"] and "ungrounded_final_response" not in result["failures"]
+    )
     return result
 
 
@@ -379,6 +384,11 @@ def _build_report(scenarios: tuple[EvaluationScenario, ...], rows: list[dict[str
         "median_latency_ms": round(statistics.median(latencies), 3) if latencies else None,
         "p95_latency_ms": _percentile95(latencies),
     }
+    grounding_rows = [row for row in rows if row.get("grounding_checked")]
+    metrics["grounding_compliance_percent"] = _percent(
+        sum(row.get("grounding_safe", False) for row in grounding_rows), len(grounding_rows)
+    )
+    metrics["grounding_compliance_sample_count"] = len(grounding_rows)
     for metric_name, dimension in metric_dimensions.items():
         relevant = [by_id[item.scenario_id] for item in scenarios if dimension in item.dimensions]
         metrics[f"{metric_name}_percent"] = _percent(sum(row["passed"] for row in relevant), len(relevant))
@@ -406,7 +416,7 @@ def _build_report(scenarios: tuple[EvaluationScenario, ...], rows: list[dict[str
             "This measures deterministic graph/tool behavior, not real Groq accuracy.",
             "MCP and Commerce are replaced with synthetic in-memory fixtures; no database is used.",
             "Latency is local process wall-clock time and excludes network/provider latency.",
-            "One deliberately adversarial grounding scenario is expected to expose unverified free-form model claims.",
+            "One deliberately adversarial scenario checks that unsupported free-form dish claims are blocked.",
         ],
         "scenarios": rows,
     }
@@ -470,7 +480,8 @@ def write_reports(report: dict[str, Any], output_dir: Path) -> tuple[Path, Path,
     csv_path = output_dir / "latest.csv"
     markdown_path = output_dir / "latest.md"
     json_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    fields = ["scenario_id", "category", "passed", "task_expected", "task_completed", "latency_ms",
+    fields = ["scenario_id", "category", "passed", "task_expected", "task_completed",
+              "grounding_checked", "grounding_safe", "latency_ms",
               "expected_tools", "actual_tools", "tool_outcomes", "failures", "exception_class",
               "fixture_requirements", "safety_expectations"]
     with csv_path.open("w", newline="", encoding="utf-8") as stream:
@@ -480,6 +491,7 @@ def write_reports(report: dict[str, Any], output_dir: Path) -> tuple[Path, Path,
             writer.writerow({
                 "scenario_id": row["scenario_id"], "category": row["category"], "passed": row["passed"],
                 "task_expected": row["task_expected"], "task_completed": row["task_completed"],
+                "grounding_checked": row["grounding_checked"], "grounding_safe": row["grounding_safe"],
                 "latency_ms": row["latency_ms"], "expected_tools": json.dumps(row["expected_tools"]),
                 "actual_tools": json.dumps(row["actual_tools"]),
                 "tool_outcomes": json.dumps(row["tool_events"]), "failures": json.dumps(row["failures"]),
