@@ -37,7 +37,7 @@ _BARE_PRICE_CLAIM = re.compile(
 _SPICE_LEVEL = re.compile(r"\bspice\s+level\s+([0-9]+)\b", re.IGNORECASE)
 _PREP_TIME = re.compile(r"\b([0-9]+)\s*(?:min|minutes)\b", re.IGNORECASE)
 _ALLERGEN_CLAIM = re.compile(
-    r"\ballergen[- ]free\b|\b([a-z][a-z0-9-]{1,30})-free\b|"
+    r"\ballergen[- ]free\b|\b([a-z][a-z0-9-]{1,30})-(?:free|safe)\b|"
     r"\bfree\s+(?:of|from)\s+([a-z][a-z -]{1,30})|"
     r"\bcontains\s+no\s+([a-z][a-z -]{1,30})|"
     r"\b(?:safe|suitable)\s+for\s+(?:(?:a|an)\s+)?(?:people\s+with\s+)?"
@@ -235,6 +235,134 @@ def _contains_name(text: str, name: str) -> bool:
     )
 
 
+def _current_turn_tool_results(messages: list[Any]) -> frozenset[str]:
+    """Return successful tools correlated to calls after the latest user turn."""
+    start = max((index for index, message in enumerate(messages)
+                 if getattr(message, "type", None) == "human"), default=-1)
+    calls: dict[str, str] = {}
+    for message in messages[start + 1:]:
+        if getattr(message, "type", None) != "ai":
+            continue
+        for call in getattr(message, "tool_calls", None) or []:
+            if isinstance(call, dict) and isinstance(call.get("id"), str) and isinstance(call.get("name"), str):
+                calls[call["id"]] = call["name"]
+    return frozenset(
+        calls[message.tool_call_id]
+        for message in messages[start + 1:]
+        if getattr(message, "type", None) == "tool"
+        and getattr(message, "status", "success") != "error"
+        and getattr(message, "tool_call_id", None) in calls
+        and calls[message.tool_call_id] == getattr(message, "name", None)
+    )
+
+
+def _tool_payload(message: Any) -> dict[str, Any] | None:
+    payload = getattr(message, "content", None)
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except (TypeError, ValueError):
+            return None
+    if isinstance(payload, dict) and set(payload) == {"result"}:
+        payload = payload["result"]
+    return payload if isinstance(payload, dict) else None
+
+
+def _verified_current_cart_snapshot(messages: list[Any]) -> dict[str, Any] | None:
+    """Read one correlated successful current-turn Commerce cart snapshot."""
+    start = max((index for index, message in enumerate(messages)
+                 if getattr(message, "type", None) == "human"), default=-1)
+    calls: dict[str, str] = {}
+    for message in messages[start + 1:]:
+        if getattr(message, "type", None) != "ai":
+            continue
+        for call in getattr(message, "tool_calls", None) or []:
+            if (isinstance(call, dict) and call.get("name") in {"view_cart", "add_to_cart"}
+                    and isinstance(call.get("id"), str)):
+                calls[call["id"]] = call["name"]
+    results = [message for message in messages[start + 1:]
+               if getattr(message, "type", None) == "tool"
+               and getattr(message, "status", "success") != "error"
+               and getattr(message, "tool_call_id", None) in calls
+               and getattr(message, "name", None) == calls[getattr(message, "tool_call_id", None)]]
+    if len(results) != 1:
+        return None
+    payload = _tool_payload(results[0])
+    if payload is None or payload.get("status") != "active" or not isinstance(payload.get("items"), list):
+        return None
+    subtotal = _decimal_or_none(payload.get("subtotal"))
+    if subtotal is None:
+        return None
+    quantity = 0
+    computed_total = Decimal("0")
+    items: list[dict[str, Any]] = []
+    for item in payload["items"]:
+        if (not isinstance(item, dict) or not isinstance(item.get("dish_id"), str)
+                or not _DISH_ID.fullmatch(item["dish_id"])
+                or isinstance(item.get("quantity"), bool) or not isinstance(item.get("quantity"), int)
+                or item["quantity"] < 1):
+            return None
+        unit_price = _decimal_or_none(item.get("unit_price"))
+        if unit_price is None:
+            return None
+        quantity += item["quantity"]
+        computed_total += unit_price * item["quantity"]
+        items.append({"dish_id": item["dish_id"], "quantity": item["quantity"], "unit_price": unit_price})
+    if computed_total != subtotal:
+        return None
+    return {"subtotal": subtotal, "quantity": quantity, "items": tuple(items),
+            "restaurant_id": payload.get("restaurant_id")}
+
+
+def confirmed_cart_update_summary(messages: list[Any]) -> str | None:
+    """Summarize one successful current-turn add using menu and Commerce facts."""
+    start = max((index for index, message in enumerate(messages)
+                 if getattr(message, "type", None) == "human"), default=-1)
+    calls: dict[str, dict[str, Any]] = {}
+    for message in messages[start + 1:]:
+        if getattr(message, "type", None) != "ai":
+            continue
+        for call in getattr(message, "tool_calls", None) or []:
+            if (isinstance(call, dict) and call.get("name") == "add_to_cart"
+                    and isinstance(call.get("id"), str) and isinstance(call.get("args"), dict)):
+                calls[call["id"]] = call["args"]
+    if len(calls) != 1:
+        return None
+    call_id, args = next(iter(calls.items()))
+    dish_id, requested_quantity = args.get("dish_id"), args.get("quantity")
+    if (not isinstance(dish_id, str) or not _DISH_ID.fullmatch(dish_id)
+            or isinstance(requested_quantity, bool) or not isinstance(requested_quantity, int)
+            or requested_quantity < 1):
+        return None
+    results = [message for message in messages[start + 1:]
+               if getattr(message, "type", None) == "tool"
+               and getattr(message, "tool_call_id", None) == call_id
+               and getattr(message, "name", None) == "add_to_cart"
+               and getattr(message, "status", "success") != "error"]
+    if len(results) != 1:
+        return None
+    payload = _tool_payload(results[0])
+    if payload is None or payload.get("status") != "active":
+        return None
+    dish = next((item for item in verified_menu_evidence(messages) if item["id"] == dish_id), None)
+    if dish is None or payload.get("restaurant_id") != dish["restaurant_id"]:
+        return None
+    items = payload.get("items")
+    if not isinstance(items, list):
+        return None
+    matching = [item for item in items if isinstance(item, dict) and item.get("dish_id") == dish_id]
+    if len(matching) != 1:
+        return None
+    item = matching[0]
+    quantity, unit_price = item.get("quantity"), _decimal_or_none(item.get("unit_price"))
+    subtotal = _decimal_or_none(payload.get("subtotal"))
+    if (isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < requested_quantity
+            or unit_price is None or dish["price"] is None or unit_price != dish["price"] or subtotal is None):
+        return None
+    return (f"Commerce confirmed the cart update completed. The cart now has {quantity} \u00d7 {dish['name']}; "
+            f"the current subtotal is \u20b9{subtotal:.2f} INR.")
+
+
 def _normalize_allergen(value: str) -> str:
     normalized = value.strip().casefold().rstrip(".,;:")
     return normalized[:-1] if normalized.endswith("s") and len(normalized) > 3 else normalized
@@ -260,6 +388,8 @@ def grounding_issue(text: str, messages: list[Any]) -> str | None:
     evidence = verified_menu_evidence(messages)
     restaurants = verified_restaurant_evidence(messages)
     dishes = tuple(evidence)
+    current_tools = _current_turn_tool_results(messages)
+    cart_snapshot = _verified_current_cart_snapshot(messages)
     known_names = tuple(item["name"] for item in dishes) + tuple(
         dict.fromkeys(item["restaurant_name"] for item in dishes)
     ) + tuple(item["name"] for item in restaurants)
@@ -296,11 +426,94 @@ def grounding_issue(text: str, messages: list[Any]) -> str | None:
         known_restaurant_mentioned = bool(restaurant_matches) or any(
             _contains_name(sentence, dish["restaurant_name"]) for dish in dishes
         )
-        if not mentioned and not known_restaurant_mentioned:
-            return "unsupported_dish_claim"
+        if not mentioned and "view_cart" in current_tools and cart_snapshot is not None \
+                and re.search(r"\bcart\b", sentence, re.I):
+            if _ALLERGEN_CLAIM.search(sentence):
+                return "unknown_allergen_claim"
+            if re.search(r"\bvegetarian\b|\bveg(?:etarian)?[- ]friendly\b", sentence, re.I):
+                by_id = {item["id"]: item for item in dishes}
+                if any(item["dish_id"] not in by_id or by_id[item["dish_id"]]["veg_type"] != "veg"
+                       for item in cart_snapshot["items"]):
+                    return "unsupported_diet_claim"
+            if re.search(r"\bjain(?:[- ]friendly|[- ]compatible)?\b", sentence, re.I):
+                by_id = {item["id"]: item for item in dishes}
+                if any(item["dish_id"] not in by_id or by_id[item["dish_id"]]["jain_friendly"] is not True
+                       for item in cart_snapshot["items"]):
+                    return "unsupported_diet_claim"
+            amounts = [Decimal(match.group("currency_amount") or match.group("word_amount"))
+                       for match in _PRICE.finditer(sentence)]
+            amounts.extend(Decimal(match.group(1)) for match in _BARE_PRICE_CLAIM.finditer(sentence))
+            if amounts and any(amount != cart_snapshot["subtotal"] for amount in amounts):
+                return "unsupported_price_claim"
+            quantity_match = re.search(
+                r"\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
+                r"(?:items?|dishes?|bowls?|plates?|orders?)\b", sentence, re.I,
+            )
+            if quantity_match:
+                quantity_values = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+                                   "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+                raw_quantity = quantity_match.group(1).casefold()
+                reported_quantity = int(raw_quantity) if raw_quantity.isdigit() else quantity_values[raw_quantity]
+                if reported_quantity != cart_snapshot["quantity"]:
+                    return "unsupported_cart_claim"
+            continue
         if (_claim_has_unknown_entity(sentence, known_names)
                 or _claim_has_unmatched_list_item(sentence, known_names)):
             return "unsupported_dish_claim"
+        if not mentioned and not known_restaurant_mentioned:
+            # A generic discovery summary is grounded by a successful current-turn
+            # search result; it does not need dish-level menu evidence or a restaurant
+            # name repeated in the sentence.
+            restaurant_sentence = bool(re.search(r"\brestaurants?\b", sentence, re.I))
+            if restaurant_sentence and "search_restaurants" in current_tools and restaurants:
+                if re.search(r"\b(?:jain|allerg|peanut|dairy|gluten)\b", sentence, re.I):
+                    return "unsupported_diet_claim"
+                if re.search(r"\bvegetarian\b|\bveg(?:etarian)?[- ]friendly\b", sentence, re.I):
+                    if not all(item["veg_available"] is True for item in restaurants):
+                        return "unsupported_diet_claim"
+                if has_price_claim:
+                    return "unsupported_price_claim"
+                continue
+            # A generic menu introduction is allowed only after a successful current
+            # menu result. Any numerical item claim still needs a named dish below.
+            if re.search(r"\bmenu\b", sentence, re.I) and "get_menu" in current_tools and dishes:
+                listed_item = re.search(
+                    r"\bmenu\s+(?:includes?|has|lists?)\s+(?:the\s+)?"
+                    r"([a-z][a-z0-9'\u2019-]*(?:\s+[a-z][a-z0-9'\u2019-]*){1,5})",
+                    sentence, re.I,
+                )
+                if listed_item and not any(_contains_name(listed_item.group(1), item["name"]) for item in dishes):
+                    return "unsupported_dish_claim"
+                if has_price_claim or _PREP_TIME.search(sentence):
+                    return "unsupported_price_claim" if has_price_claim else "unsupported_preparation_claim"
+                if re.search(r"\bvegetarian\b|\bveg(?:etarian)?[- ]friendly\b", sentence, re.I):
+                    if any(item["veg_type"] != "veg" for item in dishes):
+                        return "unsupported_diet_claim"
+                if re.search(r"\bjain(?:[- ]friendly|[- ]compatible)?\b", sentence, re.I):
+                    if any(item["jain_friendly"] is not True for item in dishes):
+                        return "unsupported_diet_claim"
+                if _ALLERGEN_CLAIM.search(sentence):
+                    return "unknown_allergen_claim"
+                continue
+            if has_price_claim:
+                return "unsupported_price_claim"
+            if _ALLERGEN_CLAIM.search(sentence):
+                return "unknown_allergen_claim"
+            if re.search(r"\b(?:mild|spicy|not spicy|low spice|spice\s+level)\b", sentence, re.I):
+                return "unsupported_spice_claim"
+            return "unsupported_dish_claim"
+        if not mentioned and "get_menu" in current_tools and re.search(r"\bmenu\b", sentence, re.I):
+            if has_price_claim or _PREP_TIME.search(sentence):
+                return "unsupported_price_claim" if has_price_claim else "unsupported_preparation_claim"
+            if re.search(r"\bvegetarian\b|\bveg(?:etarian)?[- ]friendly\b", sentence, re.I):
+                if not dishes or any(item["veg_type"] != "veg" for item in dishes):
+                    return "unsupported_diet_claim"
+            if re.search(r"\bjain(?:[- ]friendly|[- ]compatible)?\b", sentence, re.I):
+                if not dishes or any(item["jain_friendly"] is not True for item in dishes):
+                    return "unsupported_diet_claim"
+            if _ALLERGEN_CLAIM.search(sentence):
+                return "unknown_allergen_claim"
+            continue
         if not mentioned:
             vegetarian_claim = re.search(r"\bvegetarian\b|\bveg(?:etarian)?[- ]friendly\b", sentence, re.I)
             if vegetarian_claim and restaurant_matches:
@@ -309,11 +522,29 @@ def grounding_issue(text: str, messages: list[Any]) -> str | None:
                 return "unsupported_diet_claim"
             return "unsupported_dish_claim"
 
-        prices = [Decimal(match.group("currency_amount") or match.group("word_amount"))
-                  for match in _PRICE.finditer(sentence)]
-        prices.extend(Decimal(match.group(1)) for match in _BARE_PRICE_CLAIM.finditer(sentence))
-        if prices and any(dish["price"] is None or any(price != dish["price"] for price in prices)
-                          for dish in mentioned):
+        dish_spans: list[tuple[dict[str, Any], int, int]] = []
+        for item in mentioned:
+            for form in _name_forms(item["name"]):
+                match = re.search(rf"(?<!\w){re.escape(form)}(?!\w)", sentence, re.I)
+                if match:
+                    dish_spans.append((item, match.start(), match.end()))
+                    break
+
+        def nearest_dish(position: int) -> dict[str, Any]:
+            # In ordinary catalogue prose, a fact follows its dish name. Prefer
+            # the closest preceding dish; only use a following dish when the fact
+            # is written before its subject.
+            preceding = [found for found in dish_spans if found[2] <= position]
+            if preceding:
+                return max(preceding, key=lambda found: found[2])[0]
+            return min(dish_spans, key=lambda found: found[1])[0]
+
+        price_mentions = list(_PRICE.finditer(sentence))
+        prices = [(Decimal(match.group("currency_amount") or match.group("word_amount")), match.start())
+                  for match in price_mentions]
+        prices.extend((Decimal(match.group(1)), match.start()) for match in _BARE_PRICE_CLAIM.finditer(sentence))
+        if prices and any(nearest_dish(position)["price"] is None or price != nearest_dish(position)["price"]
+                          for price, position in prices):
             return "unsupported_price_claim"
         nonvegetarian_claim = re.search(r"\bnon[- ]?vegetarian\b|\bnonveg\b", sentence, re.IGNORECASE)
         not_vegetarian_claim = re.search(r"\bnot\s+vegetarian\b|\bisn't\s+vegetarian\b", sentence, re.IGNORECASE)
@@ -362,10 +593,10 @@ def grounding_issue(text: str, messages: list[Any]) -> str | None:
                                                                    for level in spice_levels)
                                 for dish in mentioned):
             return "unsupported_spice_claim"
-        prep_times = [int(match.group(1)) for match in _PREP_TIME.finditer(sentence)]
-        if prep_times and any(dish["prep_minutes"] is None or any(minutes != dish["prep_minutes"]
-                                                                   for minutes in prep_times)
-                              for dish in mentioned):
+        prep_times = [(int(match.group(1)), match.start()) for match in _PREP_TIME.finditer(sentence)]
+        if prep_times and any(nearest_dish(position)["prep_minutes"] is None
+                              or minutes != nearest_dish(position)["prep_minutes"]
+                              for minutes, position in prep_times):
             return "unsupported_preparation_claim"
     return None
 

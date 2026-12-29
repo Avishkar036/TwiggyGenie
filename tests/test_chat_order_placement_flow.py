@@ -187,7 +187,6 @@ def _flow_model() -> ScriptedModel:
         _tool("get_menu", {"restaurant_id": "R901", "veg_type": "veg", "jain_friendly": True}, "menu-1"),
         AIMessage(content="I found Fictional Sprout Kitchen and its Garden Rice Bowl."),
         _tool("add_to_cart", {"dish_id": "D9002", "quantity": 2}, "cart-1"),
-        AIMessage(content="Two Fictional Garden Rice Bowls were added."),
         _tool("view_cart", {}, "view-1"),
         AIMessage(content="Your cart has two bowls for 330 INR."),
         _tool("preview_order", {"delivery_latitude": 999, "delivery_longitude": 999}, "preview-1"),
@@ -213,11 +212,7 @@ def _drive_to_preview(client, token, model, commerce_calls) -> str:
         result = _chat(client, token, message, session_id=session_id)
         assert result.status_code == 200, result.text
         if message.startswith("Preview"):
-            assert "Subtotal: ₹330.00 INR" in result.json()["assistant_message"], (
-                f"assistant response omitted preview summary; tools={[call[0] for call in commerce_calls]}; "
-                f"model_calls={len(model.prompts)}; last_result={commerce_calls[-1][2]}; "
-                f"last_tool_states={[(getattr(m, 'name', None), getattr(m, 'status', None), type(getattr(m, 'content', None)).__name__, len(m.content) if isinstance(m.content, str) else None, m.content[:1] if isinstance(m.content, str) else None) for m in model.prompts[-1] if getattr(m, 'type', None) == 'tool']}"
-            )
+            assert "Subtotal: \u20b9330.00 INR" in result.json()["assistant_message"]
             assert ORDER_APPROVAL_PHRASE in result.json()["assistant_message"]
     return session_id
 
@@ -248,7 +243,7 @@ def test_authenticated_preview_ambiguous_phrase_and_explicit_placement_flow(chat
     assert "Order placed successfully." in response["assistant_message"]
     assert "Order ID:" in response["assistant_message"]
     assert "Status: PLACED" in response["assistant_message"]
-    assert "Total: ₹330.00 INR" in response["assistant_message"]
+    assert "Total: \u20b9330.00 INR" in response["assistant_message"]
     assert response["session_id"] == session_id
     assert [call[0] for call in commerce_calls].count("place_order") == 1
     assert all(call[2] for call in commerce_calls)

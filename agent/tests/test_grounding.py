@@ -4,7 +4,8 @@ import json
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from agent.grounding import GROUNDING_FALLBACK, grounding_issue, verified_menu_evidence
+from agent.grounding import (GROUNDING_FALLBACK, confirmed_cart_update_summary, grounding_issue,
+                             verified_menu_evidence)
 from agent.graph import create_agent_graph
 
 
@@ -63,6 +64,92 @@ def test_verified_menu_item_and_supported_facts_are_accepted() -> None:
 def test_verified_dish_regular_plural_is_grounded() -> None:
     messages = _menu_history()
     assert grounding_issue("Two Paneer Tikkas were added to your cart.", messages) is None
+
+
+def test_generic_discovery_summary_uses_successful_search_not_menu_evidence() -> None:
+    messages = [
+        HumanMessage(content="Show vegetarian restaurants in Pune."),
+        AIMessage(content="", tool_calls=[{
+            "name": "search_restaurants", "args": {"city": "Pune", "veg_available": True}, "id": "search-current",
+        }]),
+        ToolMessage(content=json.dumps([{
+            "id": "R901", "name": "Fictional Sprout Kitchen", "city": "Pune",
+            "cuisine": "Indian", "rating": "4.5", "price_band": 2, "is_open": True,
+            "open_hours": "10:00-22:00",
+        }]), tool_call_id="search-current", name="search_restaurants"),
+    ]
+    assert grounding_issue("Here are vegetarian restaurants in Pune.", messages) is None
+    assert grounding_issue("Here are vegetarian restaurants in Pune.", messages[:-1] + [
+        ToolMessage(content="[]", tool_call_id="search-current", name="search_restaurants")
+    ]) == "unsupported_dish_claim"
+    assert grounding_issue("Here are Jain-friendly restaurants in Pune.", messages) == "unsupported_diet_claim"
+
+
+def test_generic_menu_summary_requires_a_successful_current_menu() -> None:
+    messages = _menu_history()
+    assert grounding_issue(
+        "Here is the vegetarian menu for Sage Leaf with listed dishes.", messages
+    ) is None
+    assert grounding_issue(
+        "Here is the peanut-safe menu for Sage Leaf.", messages
+    ) == "unknown_allergen_claim"
+
+
+def test_menu_price_and_prep_facts_are_matched_to_nearest_verified_dish() -> None:
+    messages = _menu_history()
+    menu = json.loads(messages[-1].content)
+    menu["dishes"].append({
+        "id": "D0002", "restaurant_id": "R001", "name": "Masala Dosa", "veg_type": "veg",
+        "jain_friendly": False, "spice_level": 2, "allergens": [], "price": "120.00",
+        "prep_minutes": 10,
+    })
+    messages[-1] = ToolMessage(
+        content=json.dumps(menu), tool_call_id="menu-1", name="get_menu"
+    )
+    assert grounding_issue(
+        "Paneer Tikka costs INR 210 and takes 15 minutes; Masala Dosa costs INR 120 and takes 10 minutes.",
+        messages,
+    ) is None
+    assert grounding_issue("Paneer Tikka costs INR 999.", messages) == "unsupported_price_claim"
+
+
+def test_cart_view_summary_must_match_current_commerce_snapshot() -> None:
+    messages = _menu_history()
+    messages.extend([
+        HumanMessage(content="Show my cart."),
+        AIMessage(content="", tool_calls=[{"name": "view_cart", "args": {}, "id": "view-1"}]),
+        ToolMessage(content=json.dumps({
+            "restaurant_id": "R001", "status": "active", "items": [
+                {"dish_id": "D0001", "quantity": 2, "unit_price": "210.00"}
+            ], "subtotal": "420.00", "validation_warnings": [],
+        }), tool_call_id="view-1", name="view_cart"),
+    ])
+    assert grounding_issue("Your cart has two bowls for 420 INR.", messages) is None
+    assert grounding_issue("Your cart has two bowls for 330 INR.", messages) == "unsupported_price_claim"
+    assert grounding_issue("Your cart has three bowls for 420 INR.", messages) == "unsupported_cart_claim"
+
+
+def test_confirmed_cart_update_summary_is_correlated_to_menu_and_commerce() -> None:
+    messages = _menu_history()
+    messages.extend([
+        HumanMessage(content="Add two Paneer Tikkas to my cart."),
+        AIMessage(content="", tool_calls=[{
+            "name": "add_to_cart", "args": {"dish_id": "D0001", "quantity": 2}, "id": "cart-1",
+        }]),
+        ToolMessage(content=json.dumps({
+            "restaurant_id": "R001", "status": "active", "items": [
+                {"dish_id": "D0001", "quantity": 2, "unit_price": "210.00"}
+            ], "subtotal": "420.00", "validation_warnings": [],
+        }), tool_call_id="cart-1", name="add_to_cart"),
+    ])
+    assert confirmed_cart_update_summary(messages) == (
+        "Commerce confirmed the cart update completed. The cart now has 2 " + chr(0x00D7)
+        + " Paneer Tikka; the current subtotal is " + chr(0x20B9) + "420.00 INR."
+    )
+    bad_payload = json.loads(messages[-1].content)
+    bad_payload["restaurant_id"] = "R999"
+    messages[-1] = ToolMessage(content=json.dumps(bad_payload), tool_call_id="cart-1", name="add_to_cart")
+    assert confirmed_cart_update_summary(messages) is None
 
 
 def test_restaurant_vegetarian_claim_requires_matching_successful_search_filter() -> None:

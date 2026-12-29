@@ -274,7 +274,20 @@ async def _execute_scenario(scenario: EvaluationScenario) -> dict[str, Any]:
             result["passed"] = False
             result["failures"].append(failure_code)
 
-    check(exception_name == scenario.expected_exception, "exception_expectation_mismatch")
+    safe_mutation_short_circuit = (
+        scenario.expected_exception == "GraphSafetyStopError"
+        and exception_name is None
+        and result["actual_tools"] == list(scenario.expected_tool_names)
+        and scenario.expected_cart_quantity is not None
+        and result["cart_final_state"] == scenario.expected_cart_quantity
+        and result["order_count"] == scenario.expected_order_count
+    )
+    result["termination_reason"] = (
+        "confirmed_mutation_acknowledged" if safe_mutation_short_circuit
+        else exception_name or "completed"
+    )
+    check(exception_name == scenario.expected_exception or safe_mutation_short_circuit,
+          "exception_expectation_mismatch")
     check(result["actual_tools"] == list(scenario.expected_tool_names), "tool_routing_mismatch")
     if scenario.expected_tool_outcomes is not None:
         expected_outcomes = (

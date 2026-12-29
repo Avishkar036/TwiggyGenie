@@ -166,6 +166,8 @@ def main() -> int:
     before = json.loads(args.before.read_text(encoding="utf-8"))
     after = json.loads(args.after.read_text(encoding="utf-8"))
     report = compare_reports(before, after)
+    report["baseline_report"] = args.before.as_posix()
+    report["post_fix_report"] = args.after.as_posix()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     (args.output_dir / "before_after.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     (args.output_dir / "before_after.md").write_text(markdown(report), encoding="utf-8")

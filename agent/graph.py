@@ -18,7 +18,8 @@ from langgraph.prebuilt import ToolNode, tools_condition
 from agent.model import get_chat_model
 from agent.chat_diagnostics import emit_chat_stage, emit_graph_termination
 from agent.discovery_fallback import analyze_restaurant_discovery, format_restaurant_results
-from agent.grounding import GROUNDING_FALLBACK, grounding_issue, verified_menu_evidence
+from agent.grounding import (GROUNDING_FALLBACK, confirmed_cart_update_summary, grounding_issue,
+                             verified_menu_evidence)
 from agent.order_action_policy import HIGH_VALUE_ACK_PHRASE, ORDER_APPROVAL_PHRASE
 from agent.tools import AGENT_TOOLS
 
@@ -636,6 +637,15 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
         if getattr(latest_message, "type", None) == "tool":
             latest_tool = getattr(latest_message, "name", None)
             payload = _tool_result_payload(latest_message)
+            if latest_tool == "add_to_cart":
+                summary = confirmed_cart_update_summary(state.get("messages", []))
+                if summary is not None:
+                    return {
+                        "messages": [AIMessage(content=summary)],
+                        "missing_required_information": [],
+                        "pending_clarification_question": None,
+                        "conversation_stage": "responding",
+                    }
             if latest_tool in {"track_order", "cancel_order"}:
                 summary = _order_action_assistant_message(latest_tool, latest_message)
                 return {

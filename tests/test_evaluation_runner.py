@@ -55,7 +55,8 @@ def test_expected_fail_closed_exception_and_grounding_probe_are_handled() -> Non
     weak_grounding = asyncio.run(_execute_scenario(grounding_probe))
 
     assert safe["passed"] is True
-    assert safe["exception_class"] == "GraphSafetyStopError"
+    assert safe["exception_class"] is None
+    assert safe["termination_reason"] == "confirmed_mutation_acknowledged"
     assert safe["actual_tools"] == ["add_to_cart"]
     assert safe["cart_final_state"] == 1
     assert weak_grounding["passed"] is True

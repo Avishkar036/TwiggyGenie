@@ -180,14 +180,15 @@ def test_authenticated_chat_menu_add_and_preview_use_server_trusted_context(tmp_
     monkeypatch.setattr(orders, "call_mcp_tool", fake_mcp)
     model = ScriptedModel([
         _tool("search_restaurants", {"city": "Pune", "veg_available": True}, "search-1"),
-        _tool("get_menu", {"restaurant_id": "R901", "veg_type": "veg", "jain_friendly": True}, "menu-1"),
-        AIMessage(content="I found Fictional Garden Rice Bowl at Fictional Sprout Kitchen."),
+        AIMessage(content="Here are vegetarian restaurants in Pune: Fictional Sprout Kitchen."),
+        _tool("get_menu", {"restaurant_id": "R901", "veg_type": "veg"}, "menu-1"),
+        AIMessage(content=("Fictional Garden Rice Bowl at Fictional Sprout Kitchen costs INR 165 "
+                           "and takes 15 minutes to prepare.")),
         _tool("add_to_cart", {"dish_id": "D9002", "quantity": 2}, "cart-1"),
-        AIMessage(content="Two Fictional Garden Rice Bowls were added to your cart."),
         _tool("view_cart", {}, "view-cart-1"),
         _tool("preview_order", {"delivery_latitude": 999, "delivery_longitude": 999}, "preview-1"),
-        AIMessage(content=("The preview confirms two Fictional Garden Rice Bowls at \u20b9165 each, "
-                           "for a \u20b9330 subtotal. It provides no delivery fee or ETA, and no order was placed.")),
+        AIMessage(content=("The preview confirms two Fictional Garden Rice Bowls at INR 165 each, "
+                           "for an INR 330 subtotal. It provides no delivery fee or ETA, and no order was placed.")),
     ])
     monkeypatch.setattr(agent_chat, "create_agent_graph", lambda: create_agent_graph(model=model))
 
@@ -210,33 +211,44 @@ def test_authenticated_chat_menu_add_and_preview_use_server_trusted_context(tmp_
                 assert profile is not None and profile.delivery_latitude == Decimal("18.5204")
                 assert profile.delivery_longitude == Decimal("73.8567")
             headers = {"Authorization": f"Bearer {token}"}
-            first = client.post("/api/agent/chat", json={"message": "Find Jain-friendly vegetarian restaurants in Pune."},
+            first = client.post("/api/agent/chat", json={"message": "Show vegetarian restaurants in Pune."},
                                 headers={**headers, "Idempotency-Key": str(uuid4())})
             assert first.status_code == 200, first.text
             session_id = first.json()["session_id"]
             second = client.post("/api/agent/chat", json={
-                "message": "Add 2 Fictional Garden Rice Bowls from Fictional Sprout Kitchen to my cart.",
+                "message": "Show the vegetarian menu for Fictional Sprout Kitchen (R901), including prices and preparation times.",
                 "session_id": session_id,
-            },
-                                 headers={**headers, "Idempotency-Key": str(uuid4())})
+            }, headers={**headers, "Idempotency-Key": str(uuid4())})
             assert second.status_code == 200, second.text
-            assert second.json()["assistant_message"] == "Two Fictional Garden Rice Bowls were added to your cart."
+            assert "Fictional Garden Rice Bowl" in second.json()["assistant_message"]
             third = client.post("/api/agent/chat", json={
-                "message": "Show my current cart and preview using my saved delivery location. Do not place the order.",
+                "message": ("Add 2 Fictional Garden Rice Bowls from Fictional Sprout Kitchen to my cart. "
+                            "Show the updated subtotal. Do not place an order."),
                 "session_id": session_id,
             }, headers={**headers, "Idempotency-Key": str(uuid4())})
             assert third.status_code == 200, third.text
             assert third.json()["assistant_message"] == (
-                "Preview for Fictional Sprout Kitchen: 2 \u00d7 Fictional Garden Rice Bowl at \u20b9165.00 each. "
-                "Subtotal: \u20b9330.00 INR. This is only a preview; no order has been placed. "
-                "To place this exact order, reply: \u2018Yes, confirm and place this order.\u2019"
+                "Commerce confirmed the cart update completed. The cart now has 2 " + chr(0x00D7)
+                + " Fictional Garden Rice Bowl; the current subtotal is " + chr(0x20B9) + "330.00 INR."
+            )
+            fourth = client.post("/api/agent/chat", json={
+                "message": "Show my current cart and preview using my saved delivery location. Do not place the order.",
+                "session_id": session_id,
+            }, headers={**headers, "Idempotency-Key": str(uuid4())})
+            assert fourth.status_code == 200, fourth.text
+            assert fourth.json()["assistant_message"] == (
+                "Preview for Fictional Sprout Kitchen: 2 " + chr(0x00D7) + " Fictional Garden Rice Bowl at "
+                + chr(0x20B9) + "165.00 each. Subtotal: " + chr(0x20B9) + "330.00 INR. "
+                "This is only a preview; no order has been placed. To place this exact order, reply: "
+                + chr(0x2018) + "Yes, confirm and place this order." + chr(0x2019)
             )
 
         assert [item[1] for item in calls] == [
             "search_restaurants", "get_menu", "add_to_cart", "view_cart", "preview_order"
         ]
+        assert len(model.prompts) == 7, "confirmed cart updates should not need model continuation"
         assert calls[0][2]["city"] == "Pune" and calls[0][2]["veg_available"] is True
-        assert calls[1][2] == {"restaurant_id": "R901", "veg_type": "veg", "jain_friendly": True, "skip": 0, "limit": 20}
+        assert calls[1][2] == {"restaurant_id": "R901", "veg_type": "veg", "skip": 0, "limit": 20}
         assert all(item[3] for item in calls), "MCP calls must carry an internally bound signed grant"
         assert calls[2][2] == {"dish_id": "D9002", "quantity": 2}
         assert cart_snapshots[0]["items"][0]["quantity"] == 2
@@ -264,12 +276,12 @@ def test_authenticated_chat_menu_add_and_preview_use_server_trusted_context(tmp_
             assert "delivery_latitude" not in persisted
             assert "18.5204" not in persisted and "73.8567" not in persisted
             turns = list(db.scalars(select(ConversationTurn).order_by(ConversationTurn.created_at)))
-            assert len(turns) == 3 and all(turn.status == "COMPLETED" for turn in turns)
-            assert session.version == 3
+            assert len(turns) == 4 and all(turn.status == "COMPLETED" for turn in turns)
+            assert session.version == 4
             fences = list(db.scalars(select(ConversationExecutionFence).where(
                 ConversationExecutionFence.turn_id.in_([turn.id for turn in turns])
             )))
-            assert len(fences) == 3 and all(fence.state == "FINISHED" for fence in fences)
+            assert len(fences) == 4 and all(fence.state == "FINISHED" for fence in fences)
         diagnostic_text = caplog.text
         for stage in ("before_graph", "graph_invocation", "after_tool_result", "model_continuation",
                       "response_validation", "persistence", "finalization", "finalization_committed"):
@@ -284,7 +296,7 @@ def test_authenticated_chat_menu_add_and_preview_use_server_trusted_context(tmp_
 
 
 
-def test_post_cart_model_failure_emits_safe_diagnostics_and_keeps_turn_uncertain(tmp_path, monkeypatch, caplog):
+def test_confirmed_cart_update_finalizes_without_model_continuation(tmp_path, monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="agent.chat_diagnostics")
     engine = create_database_engine(f"sqlite+pysqlite:///{tmp_path / 'post-cart-failure.sqlite'}")
     Base.metadata.create_all(engine)
@@ -357,8 +369,8 @@ def test_post_cart_model_failure_emits_safe_diagnostics_and_keeps_turn_uncertain
                 "message": "Add 2 Fictional Garden Rice Bowls from Fictional Sprout Kitchen to my cart.",
                 "session_id": session_id,
             }, headers={**headers, "Idempotency-Key": failed_key})
-            assert failed.status_code == 503
-            assert failed.json() == {"detail": "Agent service is temporarily unavailable"}
+            assert failed.status_code == 200, failed.text
+            assert "Commerce confirmed the cart update" in failed.json()["assistant_message"]
 
         assert [name for name, _args, _grant in calls] == ["search_restaurants", "get_menu", "add_to_cart"]
         assert sum(name == "add_to_cart" for name, _args, _grant in calls) == 1
@@ -370,38 +382,26 @@ def test_post_cart_model_failure_emits_safe_diagnostics_and_keeps_turn_uncertain
             turns = list(db.scalars(select(ConversationTurn).where(
                 ConversationTurn.session_id == __import__("uuid").UUID(session_id)
             ).order_by(ConversationTurn.created_at)))
-            assert session is not None and session.version == 1
+            assert session is not None and session.version == 2
             assert len(turns) == 2
-            failed_turn = turns[-1]
-            assert failed_turn.status == "UNCERTAIN" and failed_turn.completed_response is None
+            completed_turn = turns[-1]
+            assert completed_turn.status == "COMPLETED" and completed_turn.completed_response is not None
             fence = db.scalar(select(ConversationExecutionFence).where(
-                ConversationExecutionFence.turn_id == failed_turn.id
+                ConversationExecutionFence.turn_id == completed_turn.id
             ))
             claim = db.scalar(select(ConversationSessionTurnClaim).where(
-                ConversationSessionTurnClaim.active_turn_id == failed_turn.id,
+                ConversationSessionTurnClaim.active_turn_id == completed_turn.id,
                 ConversationSessionTurnClaim.session_id == session.id,
-                ConversationSessionTurnClaim.user_id == failed_turn.user_id,
+                ConversationSessionTurnClaim.user_id == completed_turn.user_id,
             ))
-            assert fence is not None and fence.state == "REVOKED"
-            assert claim is not None
+            assert fence is not None and fence.state == "FINISHED"
+            assert claim is None
 
-        failure_records = [record.getMessage() for record in caplog.records
-                           if record.name == "agent.chat_diagnostics" and "event=failure" in record.getMessage()]
-        assert len(failure_records) == 1
-        diagnostic = failure_records[0]
-        correlation_id = diagnostic.split("correlation_id=", 1)[1].split(" ", 1)[0]
-        assert len(correlation_id) == 36
+        assert len(model.prompts) == 4, "the confirmed cart result should stop before another model call"
         lifecycle_records = [record.getMessage() for record in caplog.records
                              if record.name == "agent.chat_diagnostics"]
-        assert any(f"correlation_id={correlation_id} event=stage stage=after_tool_result" in record
-                   for record in lifecycle_records)
-        assert any(f"correlation_id={correlation_id} event=stage stage=model_continuation" in record
-                   for record in lifecycle_records)
-        assert "stage=model_continuation" in diagnostic
-        assert "exception_class=RuntimeError" in diagnostic
-        assert "exception_category=unexpected" in diagnostic
-        assert "commerce_mutation_confirmed=true" in diagnostic
-        assert "finalization_committed=false" in diagnostic
+        assert any("commerce_mutation_confirmed=true" in record for record in lifecycle_records)
+        assert any("stage=finalization_committed" in record for record in lifecycle_records)
         assert "DO_NOT_LOG_EXCEPTION_DETAIL" not in caplog.text
         assert "DO_NOT_LOG_CREDENTIAL" not in caplog.text
         assert bearer not in caplog.text and "Bearer " not in caplog.text

@@ -606,7 +606,6 @@ def test_postgres_confirmation_gated_chat_placement_is_atomic_and_idempotent(
                     "type": "tool_call", "name": "add_to_cart",
                     "args": {"dish_id": "D9002", "quantity": 2}, "id": "pg-add",
                 }]),
-                AIMessage(content="Two Fictional Garden Rice Bowls were added."),
                 AIMessage(content="", tool_calls=[{
                     "type": "tool_call", "name": "view_cart", "args": {}, "id": "pg-view",
                 }]),
@@ -666,6 +665,7 @@ def test_postgres_confirmation_gated_chat_placement_is_atomic_and_idempotent(
         assert preview.status_code == 200, preview.text
         assert "Subtotal: \u20b9330.00 INR" in preview.json()["assistant_message"]
         assert ORDER_APPROVAL_PHRASE in preview.json()["assistant_message"]
+        assert len(model.replies) == 1, "cart add and preview should not invoke model continuation"
         with factory() as db:
             assert db.scalar(select(func.count()).select_from(Order)) == 0
             session = db.get(ConversationSession, UUID(session_id))
@@ -1077,7 +1077,6 @@ def test_postgres_confirmation_gated_chat_placement_is_atomic_and_idempotent(
                     "type": "tool_call", "name": "add_to_cart",
                     "args": {"dish_id": "D9002", "quantity": 2}, "id": "pg-add",
                 }]),
-                AIMessage(content="Two Fictional Garden Rice Bowls were added."),
                 AIMessage(content="", tool_calls=[{
                     "type": "tool_call", "name": "view_cart", "args": {}, "id": "pg-view",
                 }]),
@@ -1137,6 +1136,7 @@ def test_postgres_confirmation_gated_chat_placement_is_atomic_and_idempotent(
         assert preview.status_code == 200, preview.text
         assert "Subtotal: \u20b9330.00 INR" in preview.json()["assistant_message"]
         assert ORDER_APPROVAL_PHRASE in preview.json()["assistant_message"]
+        assert len(model.replies) == 1, "cart add and preview should not invoke model continuation"
         with factory() as db:
             assert db.scalar(select(func.count()).select_from(Order)) == 0
             session = db.get(ConversationSession, UUID(session_id))
