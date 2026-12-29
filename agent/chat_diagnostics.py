@@ -42,6 +42,9 @@ _GROUNDING_REASONS = frozenset({
     "unsupported_preparation_claim",
     "unsupported_cart_claim",
 })
+_GROUNDING_RECOVERY_REASONS = frozenset({
+    "catalog_refusal_with_verified_result",
+})
 
 
 @dataclass(slots=True)
@@ -137,6 +140,20 @@ def log_grounding_rejection(reason_code: str) -> None:
         return
     _logger.info(
         "agent_chat_diagnostic correlation_id=%s event=grounding_rejection reason_code=%s commerce_mutation_confirmed=%s finalization_committed=%s",
+        context.correlation_id,
+        reason_code,
+        str(context.commerce_mutation_confirmed).lower(),
+        str(context.finalization_committed).lower(),
+    )
+
+
+def log_grounding_recovery(reason_code: str) -> None:
+    """Log a fixed recovery reason without catalog or conversation content."""
+    context = _CURRENT.get()
+    if context is None or reason_code not in _GROUNDING_RECOVERY_REASONS:
+        return
+    _logger.info(
+        "agent_chat_diagnostic correlation_id=%s event=grounding_recovery reason_code=%s commerce_mutation_confirmed=%s finalization_committed=%s",
         context.correlation_id,
         reason_code,
         str(context.commerce_mutation_confirmed).lower(),

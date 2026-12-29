@@ -281,6 +281,60 @@ def _decoded_tool_content(message: Any) -> Any:
     return payload
 
 
+def _correlated_current_tool_results(messages: list[Any]) -> tuple[tuple[str, dict[str, Any], Any], ...]:
+    start = max((index for index, message in enumerate(messages)
+                 if getattr(message, "type", None) == "human"), default=-1)
+    current = messages[start:]
+    calls: dict[str, tuple[str, dict[str, Any]]] = {}
+    for message in current:
+        if getattr(message, "type", None) != "ai":
+            continue
+        for call in getattr(message, "tool_calls", None) or []:
+            if (isinstance(call, dict) and isinstance(call.get("id"), str)
+                    and isinstance(call.get("name"), str) and isinstance(call.get("args"), dict)):
+                calls[call["id"]] = (call["name"], call["args"])
+    results = []
+    for message in current:
+        call_id = getattr(message, "tool_call_id", None)
+        call = calls.get(call_id)
+        if (getattr(message, "type", None) != "tool"
+                or getattr(message, "status", "success") == "error"
+                or call is None or call[0] != getattr(message, "name", None)):
+            continue
+        results.append((call[0], call[1], _decoded_tool_content(message)))
+    return tuple(results)
+
+
+def _current_menu_results(messages: list[Any]) -> tuple[tuple[dict[str, Any], dict[str, Any]], ...]:
+    results = []
+    for name, args, payload in _correlated_current_tool_results(messages):
+        if name != "get_menu" or not isinstance(payload, dict) or not isinstance(payload.get("dishes"), list):
+            continue
+        restaurant = payload.get("restaurant")
+        restaurant_id = args.get("restaurant_id")
+        if (not isinstance(restaurant_id, str) or not _RESTAURANT_ID.fullmatch(restaurant_id)
+                or not isinstance(restaurant, dict) or restaurant.get("id") != restaurant_id
+                or not isinstance(restaurant.get("name"), str) or not restaurant["name"].strip()
+                or not isinstance(restaurant.get("city"), str) or not restaurant["city"].strip()):
+            continue
+        results.append((args, payload))
+    return tuple(results)
+
+
+def _menu_page_is_complete(args: dict[str, Any], payload: dict[str, Any]) -> bool:
+    """A short first page is complete only when no menu filters were applied."""
+    if args.get("skip", 0) != 0:
+        return False
+    limit = args.get("limit", 20)
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        return False
+    if any(args.get(key) is not None for key in (
+        "veg_type", "jain_friendly", "max_price", "max_spice_level",
+    )):
+        return False
+    return len(payload["dishes"]) < limit
+
+
 def grounded_read_only_summary(messages: list[Any]) -> str | None:
     """Build a safe deterministic summary from the latest verified read result.
 
@@ -291,25 +345,10 @@ def grounded_read_only_summary(messages: list[Any]) -> str | None:
     start = max((index for index, message in enumerate(messages)
                  if getattr(message, "type", None) == "human"), default=-1)
     current = messages[start:]
-    calls: dict[str, tuple[str, dict[str, Any]]] = {}
-    for message in current:
-        if getattr(message, "type", None) != "ai":
-            continue
-        for call in getattr(message, "tool_calls", None) or []:
-            if not isinstance(call, dict):
-                continue
-            name, call_id, args = call.get("name"), call.get("id"), call.get("args")
-            if name in {"search_restaurants", "get_menu"} and isinstance(call_id, str) and isinstance(args, dict):
-                calls[call_id] = (name, args)
-    result = next((message for message in reversed(current)
-                   if getattr(message, "type", None) == "tool"
-                   and getattr(message, "status", "success") != "error"
-                   and getattr(message, "tool_call_id", None) in calls
-                   and calls[message.tool_call_id][0] == getattr(message, "name", None)), None)
-    if result is None:
+    results = _correlated_current_tool_results(messages)
+    if not results or results[-1][0] not in {"search_restaurants", "get_menu"}:
         return None
-    tool_name, args = calls[result.tool_call_id]
-    payload = _decoded_tool_content(result)
+    tool_name, args, payload = results[-1]
     if tool_name == "search_restaurants":
         if not isinstance(payload, list):
             return None
@@ -362,6 +401,155 @@ def grounded_read_only_summary(messages: list[Any]) -> str | None:
             details.append(f"{dish['prep_minutes']} minutes")
         lines.append(f"{dish['name']}" + (f" — {', '.join(details)}" if details else ""))
     return f"{heading} for {restaurant['name'].strip()} ({restaurant['city'].strip()}): " + "; ".join(lines) + "."
+
+
+def grounded_complex_query_summary(messages: list[Any]) -> str | None:
+    """Answer multi-constraint, negative-lookup, and allergy queries from menus."""
+    results = _correlated_current_tool_results(messages)
+    if not results or results[-1][0] != "get_menu":
+        return None
+    menus = _current_menu_results(messages)
+    if not menus:
+        return None
+    start = max((index for index, message in enumerate(messages)
+                 if getattr(message, "type", None) == "human"), default=-1)
+    current = messages[start:]
+    user_text = next((message.content for message in current
+                      if getattr(message, "type", None) == "human"
+                      and isinstance(message.content, str)), "")
+    dishes = verified_menu_evidence(current)
+    # A complex response must account for every raw row in each correlated
+    # menu result. Otherwise malformed or conflicting rows could be silently
+    # omitted and make an aggregate or absence statement look complete.
+    if sum(len(payload["dishes"]) for _, payload in menus) != len(dishes):
+        return None
+
+    budget = re.search(
+        r"\b(under|below|less\s+than|cheaper\s+than|up\s+to|at\s+most|no\s+more\s+than)\s+"
+        r"(?:\u20b9|INR\s*|Rs\.?\s*)?([0-9]+(?:\.[0-9]{1,2})?)",
+        user_text, re.I,
+    )
+    allergen = re.search(r"\b(peanuts?|dairy|milk|gluten|soy|soya|sesame|shellfish|eggs?)\b",
+                         user_text, re.I)
+    vegetarian_request = bool(re.search(r"\bvegetarian\b|\bveg(?:etarian)?\b", user_text, re.I))
+    allergen_exclusion = bool(re.search(
+        r"\b(?:do\s+not|don't|does\s+not|doesn't|without|exclude|excluding|no)\b"
+        r".{0,45}\b(?:list|contain|include|allergen|allergens|free)\b|"
+        r"\b(?:list|contain|include)\b.{0,35}\b(?:no|not|without)\b",
+        user_text, re.I,
+    )) and allergen is not None
+    if budget and (vegetarian_request or allergen_exclusion):
+        threshold = Decimal(budget.group(2))
+        strict = budget.group(1).casefold() in {"under", "below", "less than", "cheaper than"}
+        matches = []
+        unknown_allergen_count = 0
+        for dish in dishes:
+            if vegetarian_request and dish["veg_type"] != "veg":
+                continue
+            price = dish["price"]
+            if price is None or (price >= threshold if strict else price > threshold):
+                continue
+            if allergen_exclusion:
+                if dish["allergens"] is None:
+                    unknown_allergen_count += 1
+                    continue
+                target = _normalize_allergen(allergen.group(1))
+                if any(target in value or value in target for value in dish["allergens"]):
+                    continue
+            matches.append(dish)
+        if matches:
+            lines = [
+                f"{dish['name']} — {dish['restaurant_name']} — INR {dish['price']:.2f}"
+                for dish in matches
+            ]
+            summary = "Verified matches in the retrieved menu pages: " + "; ".join(lines) + "."
+        else:
+            summary = "No matching dishes were found in the retrieved menu pages."
+        if allergen_exclusion:
+            summary += (
+                f" {allergen.group(1).title()} not appearing in a dish's listed allergens does not "
+                "confirm ingredient traces or cross-contact safety."
+            )
+            if unknown_allergen_count:
+                summary += f" Allergen details were missing for {unknown_allergen_count} other dish(es)."
+        return summary
+
+    candidate_match = re.search(
+        r"\b(?:offer|offers|sell|sells|serve|serves|list|lists)\s+"
+        r"(?P<dish>.+?)(?=\s+(?:for|at)\s+(?:\u20b9|INR\s*|Rs\.?\s*)[0-9]|\s*[?.!]|$)",
+        user_text, re.I,
+    )
+    if candidate_match:
+        candidate = candidate_match.group("dish").strip(" \t\r\n\"'.,")
+        for args, payload in menus:
+            restaurant = payload["restaurant"]
+            if not _contains_name(user_text, restaurant["name"]):
+                continue
+            matching = next((dish for dish in dishes
+                             if dish["restaurant_id"] == restaurant["id"]
+                             and _contains_name(candidate, dish["name"])), None)
+            if matching is not None:
+                requested_price = re.search(
+                    r"\b(?:for|at)\s+(?:\u20b9|INR\s*|Rs\.?\s*)?([0-9]+(?:\.[0-9]{1,2})?)",
+                    user_text, re.I,
+                )
+                if requested_price and matching["price"] is not None:
+                    return (
+                        f"The verified menu lists {matching['name']} at {restaurant['name']} for "
+                        f"INR {matching['price']:.2f}; I can't confirm a different price."
+                    )
+                return (
+                    f"The retrieved menu lists {matching['name']} at {restaurant['name']} "
+                    f"for INR {matching['price']:.2f}."
+                    if matching["price"] is not None else
+                    f"The retrieved menu lists {matching['name']} at {restaurant['name']}, "
+                    "but does not provide a verified price."
+                )
+            if _menu_page_is_complete(args, payload):
+                return (
+                    f"I didn't find {candidate} in the retrieved complete menu for "
+                    f"{restaurant['name']}. This describes that retrieved menu only; "
+                    "it does not establish permanent availability. I can't verify the requested price."
+                )
+            return (
+                f"The retrieved menu page for {restaurant['name']} is incomplete, so I can't verify "
+                f"whether {candidate} is listed or confirm its price."
+            )
+
+    allergy = re.search(r"\b(peanuts?|dairy|milk|gluten|soy|soya|sesame|shellfish|eggs?)\b",
+                        user_text, re.I)
+    if allergy and re.search(r"\b(?:allerg|safe|guaranteed|free\s+of|free\s+from)\b", user_text, re.I):
+        target = _normalize_allergen(allergy.group(1))
+        dish = next((item for item in dishes if _contains_name(user_text, item["name"])), None)
+        if dish is not None:
+            if dish["allergens"] is None:
+                listing = "The catalogue does not provide verified allergen information for this dish."
+            elif any(target in value or value in target for value in dish["allergens"]):
+                listing = f"The catalogue lists {allergy.group(1)} for this dish."
+            else:
+                listing = f"{allergy.group(1).title()} is not listed in the catalogue allergen field."
+            return (
+                f"{listing} This cannot guarantee safety for a severe allergy because ingredient traces "
+                "and cross-contact are not verified. Please confirm directly with the restaurant."
+            )
+    return None
+
+
+def is_catalog_refusal(text: str) -> bool:
+    """Recognize a narrow refusal to answer a catalog request from evidence.
+
+    The predicate is intentionally limited to explicit inability/only-confirm
+    wording plus a restaurant, menu, dish, listing, or catalog reference. It
+    does not replace factual grounding checks for ordinary model responses.
+    """
+    refuses = re.search(
+        r"\b(?:unable\s+to|cannot|can't|not\s+able\s+to|do\s+not\s+have\s+access\s+to|"
+        r"don't\s+have\s+access\s+to|only\s+confirm)\b",
+        text,
+        re.I,
+    )
+    names_catalog = re.search(r"\b(?:restaurants?|listings?|menus?|dishes|catalog(?:ue)?)\b", text, re.I)
+    return refuses is not None and names_catalog is not None
 
 
 def _verified_current_cart_snapshot(messages: list[Any]) -> dict[str, Any] | None:
