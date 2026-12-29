@@ -526,7 +526,7 @@ async def _run_deterministic_named_menu_verification(
     except RestaurantSearchError:
         emit_chat_stage("deterministic_menu_search_unavailable")
         return {
-            "messages": [HumanMessage(content=user_text), AIMessage(content=(
+            "messages": [AIMessage(content=(
                 "I couldn't verify the requested restaurant in the current catalog search, "
                 "so I can't confirm its menu or dish details. Please try again later."
             ))],
@@ -565,7 +565,7 @@ async def _run_deterministic_named_menu_verification(
             or any(not isinstance(item, dict) or not isinstance(item.get("city"), str)
                    or item["city"].casefold() != city.casefold() for item in selected)):
         return {
-            "messages": [HumanMessage(content=user_text), search_call, search_result, AIMessage(content=(
+            "messages": [search_call, search_result, AIMessage(content=(
                 f"I couldn't verify the specifically named restaurant in the current {city} catalog results, "
                 "so I can't confirm the requested dish or its allergens."
             ))],
@@ -589,7 +589,7 @@ async def _run_deterministic_named_menu_verification(
             messages.extend([menu_call, ToolMessage(content="Menu retrieval is unavailable.",
                                                     tool_call_id=menu_id, name="get_menu", status="error")])
             return {
-                "messages": [*messages, AIMessage(content=(
+                "messages": [*messages[1:], AIMessage(content=(
                     "I couldn't verify all requested menu details right now. I can't make an availability "
                     "or allergy-safety claim from an incomplete retrieval."
                 ))],
@@ -643,7 +643,9 @@ async def _run_deterministic_named_menu_verification(
     emit_chat_stage("deterministic_menu_verification_completed")
     log_grounding_diagnostic("catalog_refusal_with_verified_result")
     return {
-        "messages": [*messages, AIMessage(content=summary)],
+        # The input HumanMessage is already in LangGraph state. Returning a new
+        # HumanMessage here makes the route reject an otherwise valid result.
+        "messages": [*messages[1:], AIMessage(content=summary)],
         "missing_required_information": [],
         "pending_clarification_question": None,
         "conversation_stage": "responding",

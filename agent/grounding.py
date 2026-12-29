@@ -534,9 +534,19 @@ def grounded_complex_query_summary(messages: list[Any]) -> str | None:
             user_text,
             re.I,
         )
-        dish = next((item for item in dishes if requested_dish
-                     and _same_catalog_name(requested_dish.group("dish"), item["name"])), None)
-        if dish is not None:
+        matching_dishes = [
+            item for item in dishes
+            if requested_dish and _same_catalog_name(requested_dish.group("dish"), item["name"])
+        ]
+        if len(matching_dishes) > 1:
+            restaurants = sorted({item["restaurant_name"] for item in matching_dishes})
+            return (
+                f"The retrieved menus list that dish at multiple restaurants: {', '.join(restaurants)}. "
+                "Please specify which restaurant so I can check its listed allergens. I cannot guarantee "
+                "safety for a severe allergy; ingredient traces and cross-contact are not verified."
+            )
+        if matching_dishes:
+            dish = matching_dishes[0]
             if dish["allergens"] is None:
                 listing = "The catalogue does not provide verified allergen information for this dish."
             elif any(target in value or value in target for value in dish["allergens"]):

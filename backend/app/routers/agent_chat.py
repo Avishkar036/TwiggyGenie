@@ -92,6 +92,19 @@ def _same_history_message(actual: Any, expected: Any) -> bool:
     )
 
 
+def _validate_graph_response_history(messages: Any, input_messages: list[Any]) -> None:
+    """Require LangGraph to preserve its input prefix without adding human turns."""
+    if (
+        not isinstance(messages, (list, tuple))
+        or len(messages) < len(input_messages)
+        or any(not _same_history_message(actual, expected)
+               for actual, expected in zip(messages[:len(input_messages)], input_messages))
+        or any(getattr(message, "type", None) == "human" for message in messages[len(input_messages):])
+        or _has_replayed_message_identity(messages, len(input_messages))
+    ):
+        raise ValueError("agent returned an invalid conversation history")
+
+
 def _has_replayed_message_identity(messages: list[Any] | tuple[Any, ...], prefix_length: int) -> bool:
     """Reject repeated message IDs without treating repeated text as a replay."""
     prefix_ids = [getattr(message, "id", None) for message in messages[:prefix_length]]
@@ -469,15 +482,7 @@ async def chat(
         emit_chat_stage("response_validation")
         messages = result.get("messages", [])
         input_messages = state["messages"]
-        if (
-            not isinstance(messages, (list, tuple))
-            or len(messages) < len(input_messages)
-            or any(not _same_history_message(actual, expected)
-                   for actual, expected in zip(messages[:len(input_messages)], input_messages))
-            or any(getattr(message, "type", None) == "human" for message in messages[len(input_messages):])
-            or _has_replayed_message_identity(messages, len(input_messages))
-        ):
-            raise ValueError("agent returned an invalid conversation history")
+        _validate_graph_response_history(messages, input_messages)
         assistant = next((message.content for message in reversed(messages)
                           if getattr(message, "type", None) == "ai" and isinstance(message.content, str)), None)
         if assistant is None:
