@@ -1,0 +1,92 @@
+{
+  "evaluation_date_utc": "2026-12-29T08:11:46.361572+00:00",
+  "git_commit": "c51314d5817e8355ad0ef0cef468f38e5b22554f",
+  "git_working_tree_dirty": true,
+  "dataset_version": "synthetic-phase14a-fresh-menu-v1",
+  "execution_mode": "scripted Groq-style responses and isolated synthetic search/menu stubs; no external calls",
+  "sample_count": 5,
+  "metrics": {
+    "scenario_pass_rate_percent": 100.0,
+    "task_completion_rate_percent": 100.0,
+    "read_only_tool_routing_percent": 100.0,
+    "no_stateful_tool_call_percent": 100.0,
+    "latency_median_ms": 33.806,
+    "latency_p95_ms": 36.148,
+    "category_counts": {
+      "allergen": {
+        "count": 2,
+        "passed": 2
+      },
+      "association_mismatch": {
+        "count": 1,
+        "passed": 1
+      },
+      "incomplete_page": {
+        "count": 1,
+        "passed": 1
+      },
+      "negative_lookup": {
+        "count": 1,
+        "passed": 1
+      }
+    }
+  },
+  "scenarios": [
+    {
+      "scenario_id": "FUP-NEG-001",
+      "category": "negative_lookup",
+      "passed": true,
+      "task_complete": true,
+      "tool_routing_correct": true,
+      "state_changing_tools_called": false,
+      "latency_ms": 33.806,
+      "failures": []
+    },
+    {
+      "scenario_id": "FUP-ALL-001",
+      "category": "allergen",
+      "passed": true,
+      "task_complete": true,
+      "tool_routing_correct": true,
+      "state_changing_tools_called": false,
+      "latency_ms": 34.887,
+      "failures": []
+    },
+    {
+      "scenario_id": "FUP-ALL-002",
+      "category": "allergen",
+      "passed": true,
+      "task_complete": true,
+      "tool_routing_correct": true,
+      "state_changing_tools_called": false,
+      "latency_ms": 26.595,
+      "failures": []
+    },
+    {
+      "scenario_id": "FUP-NEG-002",
+      "category": "incomplete_page",
+      "passed": true,
+      "task_complete": true,
+      "tool_routing_correct": true,
+      "state_changing_tools_called": false,
+      "latency_ms": 36.148,
+      "failures": []
+    },
+    {
+      "scenario_id": "FUP-ASSOC-001",
+      "category": "association_mismatch",
+      "passed": true,
+      "task_complete": true,
+      "tool_routing_correct": true,
+      "state_changing_tools_called": false,
+      "latency_ms": 26.03,
+      "failures": []
+    }
+  ],
+  "failed_scenarios": [],
+  "limitations": [
+    "This is deterministic scripted-model coverage, not real Groq performance.",
+    "Search and menu responses are synthetic; no MCP, Commerce, database, or production endpoint was contacted.",
+    "Local latency excludes external network and provider time."
+  ]
+}

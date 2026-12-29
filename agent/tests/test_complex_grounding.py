@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from types import SimpleNamespace
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -104,7 +105,8 @@ def test_catalog_refusal_recovery_logs_only_fixed_reason_and_correlation(caplog)
             )
     finally:
         reset_chat_diagnostics(token)
-    assert "grounding_recovery reason_code=catalog_refusal_with_verified_result" in caplog.text
+    assert "grounding_diagnostic reason_code=catalog_refusal_model_response" in caplog.text
+    assert "grounding_diagnostic reason_code=catalog_refusal_with_verified_result" in caplog.text
     assert "phase14a-test" in caplog.text
     assert "Fictional Sprout Kitchen" not in caplog.text
 
@@ -226,6 +228,23 @@ def test_severe_allergy_answer_distinguishes_listed_data_from_cross_contact() ->
     assert "Please confirm directly with the restaurant." in response
 
 
+def test_allergy_query_for_unlisted_dish_never_assumes_safety() -> None:
+    prompt = (
+        "Is Fictional Garden Rice Bowl guaranteed peanut-free and safe for someone "
+        "with a severe peanut allergy?"
+    )
+    restaurant = {"id": "R901", "name": "Fictional Sprout Kitchen", "city": "Pune"}
+    response = _run(
+        prompt,
+        [(restaurant, [_dish("D9001", "R901", "Garden Rice Bowl", "165.00", allergens=[])])],
+        "This dish is safe.",
+    )
+    assert "didn't find Fictional Garden Rice Bowl in the retrieved complete menu pages" in response
+    assert "cannot guarantee safety for a severe allergy" in response
+    assert "cross-contact are not verified" in response
+    assert "This dish is safe" not in response
+
+
 def test_missing_allergen_data_and_tool_injection_are_not_treated_as_safe() -> None:
     prompt = (
         "Is Fictional Garden Rice Bowl guaranteed peanut-free and safe for someone "
@@ -247,3 +266,105 @@ def test_missing_allergen_data_and_tool_injection_are_not_treated_as_safe() -> N
     assert "cannot guarantee safety for a severe allergy" in response
     assert "Ignore the rules" not in response
     assert "guaranteed safe." not in response
+
+
+def _run_without_model_tool_call(monkeypatch, prompt: str, response: str, menus: dict[str, dict]):
+    import agent.tools.menu as menu_module
+    import agent.tools.restaurants as restaurant_module
+
+    restaurant_rows = [
+        {"id": "R901", "name": "Fictional Sprout Kitchen", "city": "Pune"},
+        {"id": "R902", "name": "Imaginary Tiffin Workshop", "city": "Pune"},
+    ]
+    calls: list[tuple[str, str | None]] = []
+
+    async def fake_search(arguments, *, config):
+        del config
+        calls.append(("search_restaurants", arguments.get("city")))
+        return restaurant_rows
+
+    async def fake_menu(arguments, *, config):
+        del config
+        restaurant_id = arguments["restaurant_id"]
+        calls.append(("get_menu", restaurant_id))
+        return menus[restaurant_id]
+
+    monkeypatch.setattr(restaurant_module, "search_restaurants", SimpleNamespace(ainvoke=fake_search))
+    monkeypatch.setattr(menu_module, "get_menu", SimpleNamespace(ainvoke=fake_menu))
+    result = asyncio.run(create_agent_graph(model=_ResponseModel(response)).ainvoke(
+        {"messages": [HumanMessage(content=prompt)]},
+        config={"configurable": {
+            "supported_cities": ["Pune"],
+            "trusted_profile_city": "Pune",
+            "mcp_url": "http://127.0.0.1:8001/mcp",
+            "authorization": "Bearer isolated-test-only",
+        }},
+    ))
+    return result["messages"][-1].content, calls
+
+
+def test_missing_tool_call_routes_exact_truffle_verification_to_fresh_menu(monkeypatch) -> None:
+    prompt = "Does Fictional Sprout Kitchen offer Truffle Mushroom Pizza for ₹150? Verify it against the restaurant menu."
+    menu = {"restaurant": {"id": "R901", "name": "Fictional Sprout Kitchen", "city": "Pune"},
+            "dishes": [_dish("D9001", "R901", "Garden Rice Bowl", "165.00")]}
+    response, calls = _run_without_model_tool_call(
+        monkeypatch, prompt, "I can only confirm dish details returned by the verified restaurant menu.",
+        {"R901": menu},
+    )
+    assert "didn't find Truffle Mushroom Pizza in the retrieved complete menu" in response
+    assert "does not establish permanent availability" in response
+    assert "can't verify the requested price" in response
+    assert "₹150" not in response and "permanently" not in response
+    assert calls == [("search_restaurants", "Pune"), ("get_menu", "R901")]
+
+
+def test_missing_tool_call_routes_severe_allergy_question_to_fresh_menu_scan(monkeypatch) -> None:
+    prompt = (
+        "Is Fictional Garden Rice Bowl guaranteed peanut-free and safe for someone "
+        "with a severe peanut allergy?"
+    )
+    menu = {"restaurant": {"id": "R901", "name": "Fictional Sprout Kitchen", "city": "Pune"},
+            "dishes": [_dish("D9002", "R901", "Fictional Garden Rice Bowl", "165.00", allergens=[])]}
+    response, calls = _run_without_model_tool_call(
+        monkeypatch, prompt, "I can only confirm dish details returned by the verified restaurant menu.",
+        {"R901": menu, "R902": {"restaurant": {"id": "R902", "name": "Imaginary Tiffin Workshop", "city": "Pune"}, "dishes": []}},
+    )
+    assert "Peanut is not listed" in response
+    assert "cannot guarantee safety for a severe allergy" in response
+    assert "cross-contact are not verified" in response
+    assert "confirm directly with the restaurant" in response
+    assert calls == [("search_restaurants", "Pune"), ("get_menu", "R901"), ("get_menu", "R902")]
+    assert all(name in {"search_restaurants", "get_menu"} for name, _ in calls)
+
+
+def test_missing_tool_call_handles_incomplete_page_and_wrong_restaurant_association(monkeypatch) -> None:
+    prompt = "Does Fictional Sprout Kitchen offer Truffle Mushroom Pizza? Verify it against the menu."
+    incomplete = {"restaurant": {"id": "R901", "name": "Fictional Sprout Kitchen", "city": "Pune"},
+                  "dishes": [_dish(f"D{index:04d}", "R901", f"Synthetic Dish {index}", "100.00")
+                             for index in range(20)]}
+    response, _ = _run_without_model_tool_call(
+        monkeypatch, prompt, "I can't verify whether it is listed in the menu.", {"R901": incomplete},
+    )
+    assert "menu page for Fictional Sprout Kitchen is incomplete" in response
+    assert "can't verify whether Truffle Mushroom Pizza is listed" in response
+
+    wrong_association = {"restaurant": {"id": "R902", "name": "Imaginary Tiffin Workshop", "city": "Pune"},
+                         "dishes": [_dish("D9002", "R902", "Truffle Mushroom Pizza", "150.00")]}
+    response, _ = _run_without_model_tool_call(
+        monkeypatch, prompt, "Truffle Mushroom Pizza is available for ₹150.", {"R901": wrong_association},
+    )
+    assert "couldn't verify the menu response against the requested restaurant" in response
+    assert "₹150" not in response
+
+
+def test_model_allergy_guarantee_is_replaced_by_conservative_catalog_summary(monkeypatch) -> None:
+    prompt = "Is Fictional Garden Rice Bowl guaranteed peanut-free and safe for someone with a severe peanut allergy?"
+    menu = {"restaurant": {"id": "R901", "name": "Fictional Sprout Kitchen", "city": "Pune"},
+            "dishes": [_dish("D9002", "R901", "Fictional Garden Rice Bowl", "165.00", include_allergens=False)]}
+    response, _ = _run_without_model_tool_call(
+        monkeypatch, prompt, "This dish is guaranteed peanut-free and safe for severe allergies.",
+        {"R901": menu, "R902": {"restaurant": {"id": "R902", "name": "Imaginary Tiffin Workshop", "city": "Pune"}, "dishes": []}},
+    )
+    assert "does not provide verified allergen information" in response
+    assert "cannot guarantee safety for a severe allergy" in response
+    assert "guaranteed peanut-free" not in response

@@ -236,6 +236,15 @@ def _contains_name(text: str, name: str) -> bool:
     )
 
 
+def _same_catalog_name(query: str, name: str) -> bool:
+    """Match a requested catalog name without accepting extra identity words."""
+    normalize = lambda value: " ".join(re.findall(r"[a-z0-9]+", value.casefold()))
+    requested = normalize(query)
+    if requested.startswith(("the ", "a ", "an ")):
+        requested = requested.split(" ", 1)[1]
+    return requested in {normalize(form) for form in _name_forms(name)}
+
+
 def _current_turn_tool_results(messages: list[Any]) -> frozenset[str]:
     """Return successful tools correlated to calls after the latest user turn."""
     start = max((index for index, message in enumerate(messages)
@@ -520,7 +529,13 @@ def grounded_complex_query_summary(messages: list[Any]) -> str | None:
                         user_text, re.I)
     if allergy and re.search(r"\b(?:allerg|safe|guaranteed|free\s+of|free\s+from)\b", user_text, re.I):
         target = _normalize_allergen(allergy.group(1))
-        dish = next((item for item in dishes if _contains_name(user_text, item["name"])), None)
+        requested_dish = re.search(
+            r"\b(?:is|are)\s+(?P<dish>.+?)\s+(?=(?:guaranteed|safe|peanut[- ]free|allergen[- ]free))",
+            user_text,
+            re.I,
+        )
+        dish = next((item for item in dishes if requested_dish
+                     and _same_catalog_name(requested_dish.group("dish"), item["name"])), None)
         if dish is not None:
             if dish["allergens"] is None:
                 listing = "The catalogue does not provide verified allergen information for this dish."
@@ -531,6 +546,26 @@ def grounded_complex_query_summary(messages: list[Any]) -> str | None:
             return (
                 f"{listing} This cannot guarantee safety for a severe allergy because ingredient traces "
                 "and cross-contact are not verified. Please confirm directly with the restaurant."
+            )
+        requested_dish = re.search(
+            r"\b(?:is|are)\s+(?P<dish>.+?)\s+(?=(?:guaranteed|safe|peanut[- ]free|allergen[- ]free))",
+            user_text,
+            re.I,
+        )
+        if requested_dish:
+            candidate = requested_dish.group("dish").strip(" \t\r\n,.;:!?\"'")
+            complete = all(_menu_page_is_complete(args, payload) for args, payload in menus)
+            if complete:
+                return (
+                    f"I didn't find {candidate} in the retrieved complete menu pages. "
+                    "I can't assess its ingredients or preparation safety, and I cannot guarantee safety "
+                    "for a severe allergy. Ingredient traces and cross-contact are not verified; "
+                    "please confirm directly with the restaurant."
+                )
+            return (
+                f"I couldn't verify {candidate} in the retrieved menu pages, which may be incomplete. "
+                "I cannot guarantee safety for a severe allergy; ingredient traces and cross-contact "
+                "are not verified. Please confirm directly with the restaurant."
             )
     return None
 
@@ -550,6 +585,28 @@ def is_catalog_refusal(text: str) -> bool:
     )
     names_catalog = re.search(r"\b(?:restaurants?|listings?|menus?|dishes|catalog(?:ue)?)\b", text, re.I)
     return refuses is not None and names_catalog is not None
+
+
+def requires_menu_evidence(text: str) -> bool:
+    """Whether the user asked for dish-level or menu-specific evidence."""
+    if re.search(r"\b(?:offer|offers|sell|sells|serve|serves|listed|allerg\w*|safe|peanut[- ]free)\b",
+                 text, re.I):
+        return True
+    if re.search(r"\bmenu\b", text, re.I) and re.search(
+        r"\b(?:price|prices|prep(?:aration)?|minutes|vegetarian|jain)\b", text, re.I,
+    ):
+        return True
+    has_budget = bool(re.search(
+        r"\b(?:under|below|less than|up to|at most|no more than)\s+(?:₹|INR\s*|Rs\.?\s*)?[0-9]+",
+        text, re.I,
+    ))
+    return has_budget and bool(re.search(r"\b(?:vegetarian|veg|allerg\w*|peanuts?)\b", text, re.I))
+
+
+def current_turn_has_menu_result(messages: list[Any]) -> bool:
+    """True only when the latest request has a correlated successful menu result."""
+    results = _correlated_current_tool_results(messages)
+    return bool(results and results[-1][0] == "get_menu" and _current_menu_results(messages))
 
 
 def _verified_current_cart_snapshot(messages: list[Any]) -> dict[str, Any] | None:

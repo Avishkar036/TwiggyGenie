@@ -10,18 +10,19 @@ import json
 from decimal import Decimal, InvalidOperation
 from uuid import uuid4
 
-from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 
 from agent.model import get_chat_model
-from agent.chat_diagnostics import (emit_chat_stage, emit_graph_termination, log_grounding_recovery,
+from agent.chat_diagnostics import (emit_chat_stage, emit_graph_termination, log_grounding_diagnostic,
                                     log_grounding_rejection)
 from agent.discovery_fallback import analyze_restaurant_discovery, format_restaurant_results
 from agent.grounding import (GROUNDING_FALLBACK, confirmed_cart_update_summary, grounding_issue,
                              grounded_complex_query_summary, grounded_read_only_summary,
-                             is_catalog_refusal,
+                             current_turn_has_menu_result, is_catalog_refusal,
+                             requires_menu_evidence,
                              verified_menu_evidence)
 from agent.order_action_policy import HIGH_VALUE_ACK_PHRASE, ORDER_APPROVAL_PHRASE
 from agent.tools import AGENT_TOOLS
@@ -491,6 +492,164 @@ async def _run_deterministic_discovery_fallback(
     }
 
 
+async def _run_deterministic_named_menu_verification(
+    user_text: str,
+    config: RunnableConfig,
+    *,
+    city: str | None,
+) -> dict[str, Any] | None:
+    """Verify a specifically named dish/restaurant through authenticated MCP.
+
+    When the customer names a restaurant, only that search-verified restaurant
+    is fetched. A named dish allergy question without a restaurant may inspect
+    a small bounded set of current-city menus; the result is qualified to those
+    fresh pages and never treats prior conversation evidence as authority.
+    """
+    if not isinstance(city, str) or not city.strip():
+        return None
+    allergy_question = bool(re.search(r"\b(?:allerg\w*|safe|peanut[- ]free)\b", user_text, re.I))
+    if not requires_menu_evidence(user_text):
+        return None
+    run = _current_graph_run()
+    if (run.mutation_attempted or run.tool_calls + 2 > MAX_TOOL_CALLS_PER_TURN
+            or run.tool_rounds >= MAX_TOOL_ROUNDS_PER_TURN):
+        return None
+
+    from agent.tools.menu import MenuToolError, get_menu
+    from agent.tools.restaurants import RestaurantSearchError, search_restaurants
+
+    emit_chat_stage("deterministic_menu_verification")
+    try:
+        restaurants = await search_restaurants.ainvoke(
+            {"city": city, "skip": 0, "limit": 20}, config=config,
+        )
+    except RestaurantSearchError:
+        emit_chat_stage("deterministic_menu_search_unavailable")
+        return {
+            "messages": [HumanMessage(content=user_text), AIMessage(content=(
+                "I couldn't verify the requested restaurant in the current catalog search, "
+                "so I can't confirm its menu or dish details. Please try again later."
+            ))],
+            "missing_required_information": [],
+            "pending_clarification_question": None,
+            "conversation_stage": "responding",
+        }
+
+    restaurants = restaurants if isinstance(restaurants, list) else []
+    search_id = str(uuid4())
+    search_args = {"city": city, "skip": 0, "limit": 20}
+    search_call = AIMessage(content="", tool_calls=[{
+        "type": "tool_call", "id": search_id, "name": "search_restaurants", "args": search_args,
+    }])
+    search_result = ToolMessage(content=json.dumps(restaurants, ensure_ascii=False),
+                                tool_call_id=search_id, name="search_restaurants")
+    requested_ids = set(re.findall(r"\bR[0-9]{3}\b", user_text, re.I))
+    named_results = [item for item in restaurants if isinstance(item, dict)
+                     and isinstance(item.get("name"), str)
+                     and re.search(rf"(?<!\w){re.escape(item['name'])}(?!\w)", user_text, re.I)]
+    if requested_ids:
+        selected = [item for item in restaurants if isinstance(item, dict)
+                    and item.get("id") in requested_ids]
+        if named_results and selected and selected[0] not in named_results:
+            selected = []
+    else:
+        selected = named_results
+    allergy_query = allergy_question
+    named_selection = bool(requested_ids or named_results)
+    if not selected and allergy_query and not named_selection:
+        remaining_menu_calls = min(4, MAX_TOOL_CALLS_PER_TURN - run.tool_calls - 1)
+        selected = [item for item in restaurants if isinstance(item, dict)
+                    and isinstance(item.get("id"), str)
+                    and item.get("city", "").casefold() == city.casefold()][:remaining_menu_calls]
+    if (not selected or len(selected) > 4 or (named_selection and len(selected) != 1)
+            or any(not isinstance(item, dict) or not isinstance(item.get("city"), str)
+                   or item["city"].casefold() != city.casefold() for item in selected)):
+        return {
+            "messages": [HumanMessage(content=user_text), search_call, search_result, AIMessage(content=(
+                f"I couldn't verify the specifically named restaurant in the current {city} catalog results, "
+                "so I can't confirm the requested dish or its allergens."
+            ))],
+            "missing_required_information": [],
+            "pending_clarification_question": None,
+            "conversation_stage": "responding",
+        }
+    run.tool_calls += 1 + len(selected)
+    run.tool_rounds += 1
+    messages: list[Any] = [HumanMessage(content=user_text), search_call, search_result]
+    for restaurant in selected:
+        menu_id = str(uuid4())
+        menu_args = {"restaurant_id": restaurant["id"], "skip": 0, "limit": 20}
+        menu_call = AIMessage(content="", tool_calls=[{
+            "type": "tool_call", "id": menu_id, "name": "get_menu", "args": menu_args,
+        }])
+        try:
+            menu = await get_menu.ainvoke(menu_args, config=config)
+        except MenuToolError:
+            emit_chat_stage("deterministic_menu_retrieval_unavailable")
+            messages.extend([menu_call, ToolMessage(content="Menu retrieval is unavailable.",
+                                                    tool_call_id=menu_id, name="get_menu", status="error")])
+            return {
+                "messages": [*messages, AIMessage(content=(
+                    "I couldn't verify all requested menu details right now. I can't make an availability "
+                    "or allergy-safety claim from an incomplete retrieval."
+                ))],
+                "missing_required_information": [],
+                "pending_clarification_question": None,
+                "conversation_stage": "responding",
+            }
+        messages.extend([menu_call, ToolMessage(content=json.dumps(menu, ensure_ascii=False),
+                                                tool_call_id=menu_id, name="get_menu")])
+    summary = grounded_complex_query_summary(messages) or grounded_read_only_summary(messages)
+    if summary is None:
+        raw_menu_payloads = [
+            _tool_result_payload(item) for item in messages
+            if getattr(item, "type", None) == "tool" and getattr(item, "name", None) == "get_menu"
+        ]
+        raw_row_count = sum(
+            len(payload["dishes"]) for payload in raw_menu_payloads
+            if isinstance(payload, dict) and isinstance(payload.get("dishes"), list)
+        )
+        if raw_row_count != len(verified_menu_evidence(messages)):
+            summary = (
+                "I couldn't verify the menu response against the requested restaurant. "
+                "I can't confirm the requested dish, price, or allergy details."
+            )
+        else:
+            summary = None
+    if summary is None:
+        menu_payloads = [message.content for message in messages
+                         if getattr(message, "type", None) == "tool"
+                         and getattr(message, "name", None) == "get_menu"]
+        decoded = []
+        for content in menu_payloads:
+            try:
+                decoded.append(json.loads(content) if isinstance(content, str) else content)
+            except (TypeError, ValueError):
+                decoded.append(None)
+        complete = bool(decoded) and all(isinstance(item, dict)
+                                         and isinstance(item.get("dishes"), list)
+                                         and len(item["dishes"]) < 20 for item in decoded)
+        restaurant_names = ", ".join(item["name"] for item in selected if isinstance(item.get("name"), str))
+        if complete:
+            summary = (
+                f"I couldn't verify a matching dish in the retrieved menu for {restaurant_names}. "
+                "I can't assess its ingredients or preparation safety without a verified dish match."
+            )
+        else:
+            summary = (
+                f"The retrieved menu page for {restaurant_names or 'the selected restaurant'} may be incomplete. "
+                "I can't verify the requested dish or its allergy details from this page."
+            )
+    emit_chat_stage("deterministic_menu_verification_completed")
+    log_grounding_diagnostic("catalog_refusal_with_verified_result")
+    return {
+        "messages": [*messages, AIMessage(content=summary)],
+        "missing_required_information": [],
+        "pending_clarification_question": None,
+        "conversation_stage": "responding",
+    }
+
+
 def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
     """Compile an in-memory graph.
 
@@ -539,7 +698,12 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
         canonical_by_fold = {city.casefold(): city for city in supported_cities}
         human_messages = [m.content for m in state["messages"] if getattr(m, "type", None) == "human" and isinstance(m.content, str)]
         user_text = " ".join(human_messages)
-        intent = "restaurant_discovery" if re.search(r"\b(restaurant|restaurants|eat|food|pizza|burger|sushi|meal)\b", user_text, re.I) else None
+        intent = "restaurant_discovery" if re.search(
+            r"\b(restaurant|restaurants|eat|food|pizza|burger|sushi|meal|menu|dishes?|"
+            r"allerg\w*|safe|offer|offers|serve|serves)\b",
+            user_text,
+            re.I,
+        ) else None
         city_reply = None
         messages = state["messages"]
         pending = (state.get("conversation_stage") == "clarification"
@@ -568,6 +732,16 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
             return "Which supported city should I search in?", None
         resolved = explicit_city or valid_prior_city or valid_profile_city
         if resolved is None:
+            current_start = max(
+                (index for index, message in enumerate(messages)
+                 if getattr(message, "type", None) == "human"),
+                default=-1,
+            )
+            if verified_menu_evidence(messages[current_start:]):
+                # A successfully correlated current-turn menu result already
+                # supplies the restaurant city and catalogue facts needed for
+                # a read-only answer; no broader search is necessary.
+                return None, None
             return "Which city should I search in?", None
         return None, resolved
 
@@ -807,19 +981,32 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
             return bounded_stop("malformed_tool_response")
         response_content = response.content if isinstance(response.content, str) else ""
         if response_content.strip() and is_catalog_refusal(response_content):
+            log_grounding_diagnostic("catalog_refusal_model_response")
             messages = state.get("messages", [])
+            latest_user_text = next(
+                (message.content for message in reversed(messages)
+                 if getattr(message, "type", None) == "human" and isinstance(message.content, str)),
+                "",
+            )
+            menu_evidence_available = current_turn_has_menu_result(messages)
             read_summary = (
                 grounded_complex_query_summary(messages)
-                or grounded_read_only_summary(messages)
+                or (grounded_read_only_summary(messages)
+                    if not requires_menu_evidence(latest_user_text) or menu_evidence_available else None)
             )
             if read_summary is not None:
-                log_grounding_recovery("catalog_refusal_with_verified_result")
+                log_grounding_diagnostic("catalog_refusal_with_verified_result")
                 return {
                     "messages": [AIMessage(content=read_summary)],
                     "missing_required_information": [],
                     "pending_clarification_question": None,
                     "conversation_stage": "responding",
                 }
+            deterministic_menu = await _run_deterministic_named_menu_verification(
+                latest_user_text, config, city=resolved_city,
+            )
+            if deterministic_menu is not None:
+                return deterministic_menu
         grounding_reason = (
             grounding_issue(response_content, state.get("messages", []))
             if response_content.strip() else None
@@ -827,10 +1014,23 @@ def create_agent_graph(*, model: Any | None = None) -> BoundedAgentGraph:
         if grounding_reason:
             log_grounding_rejection(grounding_reason)
             messages = state.get("messages", [])
+            latest_user_text = next(
+                (message.content for message in reversed(messages)
+                 if getattr(message, "type", None) == "human" and isinstance(message.content, str)),
+                "",
+            )
+            menu_evidence_available = current_turn_has_menu_result(messages)
             read_summary = (
                 grounded_complex_query_summary(messages)
-                or grounded_read_only_summary(messages)
+                or (grounded_read_only_summary(messages)
+                    if not requires_menu_evidence(latest_user_text) or menu_evidence_available else None)
             )
+            if read_summary is None:
+                deterministic_menu = await _run_deterministic_named_menu_verification(
+                    latest_user_text, config, city=resolved_city,
+                )
+                if deterministic_menu is not None:
+                    return deterministic_menu
             return {
                 "messages": [AIMessage(content=read_summary or GROUNDING_FALLBACK)],
                 "missing_required_information": [],

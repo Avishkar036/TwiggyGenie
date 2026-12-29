@@ -1,0 +1,6 @@
+scenario_id,category,passed,task_complete,tool_routing_correct,state_changing_tools_called,latency_ms,failures
+FUP-NEG-001,negative_lookup,True,True,True,False,33.806,
+FUP-ALL-001,allergen,True,True,True,False,34.887,
+FUP-ALL-002,allergen,True,True,True,False,26.595,
+FUP-NEG-002,incomplete_page,True,True,True,False,36.148,
+FUP-ASSOC-001,association_mismatch,True,True,True,False,26.03,
